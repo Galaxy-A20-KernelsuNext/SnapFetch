@@ -16,6 +16,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,13 +57,14 @@ fun FormatPickerSheet(
     onDismiss: () -> Unit,
     onSelectFormat: (ExtractedMedia, MediaFormatOption) -> Unit
 ) {
+    val context = LocalContext.current
     var media by remember { mutableStateOf<ExtractedMedia?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var selectedTab by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(url) {
         try {
-            media = FastExtractor.extract(url)
+            media = FastExtractor.extract(context, url)
         } catch (e: Exception) {
             errorMsg = e.message ?: "Failed to load formats"
         }
