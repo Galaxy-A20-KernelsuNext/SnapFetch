@@ -1,10 +1,13 @@
 package com.snapfetch.app
 
+import android.content.Context
 import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.stream.StreamInfo
+import java.io.File
 
 data class MediaFormatOption(
     val id: String,
@@ -27,18 +30,35 @@ data class ExtractedMedia(
 
 object FastExtractor {
 
+    fun normalizeUrl(raw: String): String {
+        val t = raw.trim()
+        return when {
+            t.startsWith("//") -> "https:$t"
+            t.startsWith("www.", true) -> "https://$t"
+            !t.startsWith("http", true) -> "https://$t"
+            else -> t
+        }
+    }
+
     private fun isYouTube(url: String): Boolean {
         return url.contains("youtube.com", true) ||
                url.contains("youtu.be", true) ||
                url.contains("youtube-nocookie.com", true)
     }
 
-    suspend fun extract(url: String): ExtractedMedia = withContext(Dispatchers.IO) {
-        if (isYouTube(url)) {
-            extractWithNewPipe(url)
-        } else {
-            extractWithYtDlp(url)
+    suspend fun extract(context: Context, rawUrl: String): ExtractedMedia = withContext(Dispatchers.IO) {
+        val url = normalizeUrl(rawUrl)
+        val cookieFile = File(context.filesDir, "yt_cookies.txt")
+        val hasCookies = cookieFile.exists() && cookieFile.length() > 20L
+
+        if (isYouTube(url) && !hasCookies) {
+            try {
+                return@withContext extractWithNewPipe(url)
+            } catch (_: Exception) {
+                return@withContext extractWithYtDlp(context, url, isYt = true)
+            }
         }
+        return@withContext extractWithYtDlp(context, url, isYt = isYouTube(url))
     }
 
     private fun extractWithNewPipe(url: String): ExtractedMedia {
@@ -118,26 +138,41 @@ object FastExtractor {
         )
     }
 
-    private fun extractWithYtDlp(url: String): ExtractedMedia {
-        val info = YoutubeDL.getInstance().getInfo(url)
+    private fun extractWithYtDlp(context: Context, url: String, isYt: Boolean): ExtractedMedia {
+        val req = YoutubeDLRequest(url).apply {
+            addOption("--no-playlist")
+            val cookieFile = File(context.filesDir, "yt_cookies.txt")
+            if (cookieFile.exists() && cookieFile.length() > 20L) {
+                addOption("--cookies", cookieFile.absolutePath)
+            } else if (isYt) {
+                addOption("--extractor-args", "youtube:player_client=tv,android_vr,web_safari")
+            }
+        }
+
+        val info = YoutubeDL.getInstance().getInfo(req)
 
         val videos = info.formats.orEmpty()
             .filter { !it.vcodec.isNullOrEmpty() && it.vcodec != "none" }
             .map { f ->
+                val fps = if (f.fps > 30) "${f.fps}" else ""
                 MediaFormatOption(
                     id = f.formatId ?: "best",
-                    label = if (f.height > 0) "${f.height}p" else (f.formatNote ?: "HD"),
+                    label = if (f.height > 0) "${f.height}p$fps" else (f.formatNote ?: "HD"),
                     ext = (f.ext ?: "mp4").uppercase(),
-                    codec = f.vcodec ?: "Auto",
+                    codec = simplifyCodec(f.vcodec),
                     sizeText = formatSize(f.fileSize),
                     isAudioOnly = false,
                     ytdlFormatId = "${f.formatId}+bestaudio/best"
                 )
-            }.reversed()
+            }
+            .distinctBy { "${it.label}_${it.ext}_${it.codec}" }
+            .sortedByDescending { it.label.filter { c -> c.isDigit() }.toIntOrNull() ?: 0 }
 
         val audios = listOf(
             MediaFormatOption("ytdl_m4a", "Best M4A", "M4A", "AAC", "~", true, "bestaudio[ext=m4a]/bestaudio"),
-            MediaFormatOption("ytdl_mp3", "MP3 320k", "MP3", "FFmpeg", "~", true, "bestaudio")
+            MediaFormatOption("ytdl_opus", "Best Opus", "OPUS", "Opus", "~", true, "bestaudio[ext=webm]/bestaudio"),
+            MediaFormatOption("ytdl_mp3", "MP3 320k", "MP3", "FFmpeg", "~", true, "bestaudio"),
+            MediaFormatOption("ytdl_flac", "Lossless", "FLAC", "FFmpeg", "~", true, "bestaudio")
         )
 
         return ExtractedMedia(
