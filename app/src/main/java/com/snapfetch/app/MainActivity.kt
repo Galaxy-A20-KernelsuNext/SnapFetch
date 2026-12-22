@@ -1,6 +1,7 @@
 package com.snapfetch.app
 
 import android.Manifest
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -62,7 +63,18 @@ fun HomeScreen() {
     val tasks by DownloadEngine.tasks.collectAsState()
 
     Scaffold(
-        topBar = { TopAppBar(title = { Text("SnapFetch") }) }
+        topBar = {
+            TopAppBar(
+                title = { Text("SnapFetch") },
+                actions = {
+                    TextButton(onClick = {
+                        context.startActivity(Intent(context, YtLoginActivity::class.java))
+                    }) {
+                        Text("Fix Bot (YT Login)")
+                    }
+                }
+            )
+        }
     ) { pad ->
         Column(modifier = Modifier.padding(pad).padding(16.dp).fillMaxSize()) {
             OutlinedTextField(
@@ -75,8 +87,8 @@ fun HomeScreen() {
             Spacer(Modifier.height(8.dp))
             Button(
                 onClick = {
-                    val clean = urlInput.trim()
-                    if (clean.startsWith("http")) activeSheetUrl = clean
+                    val clean = FastExtractor.normalizeUrl(urlInput)
+                    if (clean.contains(".")) activeSheetUrl = clean
                     else Toast.makeText(context, "Valid link din", Toast.LENGTH_SHORT).show()
                 },
                 modifier = Modifier.fillMaxWidth()
