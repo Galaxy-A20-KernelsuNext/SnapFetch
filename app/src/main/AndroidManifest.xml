@@ -33,5 +33,9 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".YtLoginActivity"
+            android:exported="false" />
+
     </application>
 </manifest>
