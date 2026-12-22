@@ -55,8 +55,8 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("io.coil-kt:coil-compose:2.7.0")
 
-    // Fast YouTube Resolution Engine
-    implementation("com.github.teamnewpipe:NewPipeExtractor:v0.26.5")
+    // Fast YouTube Resolution Engine (Updated)
+    implementation("com.github.teamnewpipe:NewPipeExtractor:v0.27.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     // Universal Downloader + FFmpeg
