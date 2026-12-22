@@ -45,6 +45,12 @@ object DownloadEngine {
                 val request = YoutubeDLRequest(url).apply {
                     addOption("--no-playlist")
                     addOption("--concurrent-fragments", "8")
+                    val cookieFile = File(context.filesDir, "yt_cookies.txt")
+                    if (cookieFile.exists() && cookieFile.length() > 20L) {
+                        addOption("--cookies", cookieFile.absolutePath)
+                    } else {
+                        addOption("--extractor-args", "youtube:player_client=tv,android_vr,web_safari")
+                    }
                     addOption("--embed-metadata")
                     addOption("-o", "${tempDir.absolutePath}/%(title).80s.%(ext)s")
 
