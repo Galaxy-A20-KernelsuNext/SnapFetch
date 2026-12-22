@@ -17,6 +17,7 @@ class App : Application() {
             try {
                 YoutubeDL.getInstance().init(this@App)
                 FFmpeg.getInstance().init(this@App)
+                YoutubeDL.getInstance().updateYoutubeDL(this@App, YoutubeDL.UpdateChannel.NIGHTLY)
             } catch (e: Exception) {
                 e.printStackTrace()
             }
