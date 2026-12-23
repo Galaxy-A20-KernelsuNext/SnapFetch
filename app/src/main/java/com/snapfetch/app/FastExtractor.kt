@@ -235,32 +235,53 @@ object FastExtractor {
             }
         }
 
+        // Cover Art সাপোর্টসহ MP3 ও M4A সবার উপরে
         val audios = mutableListOf<MediaFormatOption>()
+        val baseAudio = bestM4aAudio ?: bestOpusAudio
+        val baseAudioBytes = baseAudio?.itagItem?.contentLength ?: -1L
+
+        audios.add(MediaFormatOption("mp3_320", "MP3 320k (Cover Art)", "MP3", "FFmpeg", "~", true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 320))
+        if (bestM4aAudio != null) {
+            audios.add(
+                MediaFormatOption(
+                    id = "aud_${bestM4aAudio.itag}",
+                    label = "${bestM4aAudio.averageBitrate} kbps (Cover Art)",
+                    ext = "M4A",
+                    codec = "AAC",
+                    sizeText = formatSize(bestM4aAudio.itagItem?.contentLength ?: -1L),
+                    isAudioOnly = true,
+                    directUrl = bestM4aAudio.content,
+                    directAudioBytes = bestM4aAudio.itagItem?.contentLength ?: -1L,
+                    thumbnailUrl = thumb,
+                    audioBitrateKbps = bestM4aAudio.averageBitrate
+                )
+            )
+        }
+        audios.add(MediaFormatOption("mp3_192", "MP3 192k (Cover Art)", "MP3", "FFmpeg", "~", true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 192))
+        audios.add(MediaFormatOption("mp3_128", "MP3 128k (Cover Art)", "MP3", "FFmpeg", "~", true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 128))
+
         info.audioStreams.sortedByDescending { it.averageBitrate }.forEach { aus ->
             val aBytes = aus.itagItem?.contentLength ?: -1L
             val rawSuffix = aus.format?.suffix?.lowercase() ?: "m4a"
             val cleanExt = if (rawSuffix == "webm") "OPUS" else rawSuffix.uppercase()
-            audios.add(
-                MediaFormatOption(
-                    id = "aud_${aus.itag}",
-                    label = "${aus.averageBitrate} kbps",
-                    ext = cleanExt,
-                    codec = simplifyCodec(aus.codec),
-                    sizeText = formatSize(aBytes),
-                    isAudioOnly = true,
-                    directUrl = aus.content,
-                    directAudioBytes = aBytes,
-                    thumbnailUrl = thumb,
-                    audioBitrateKbps = aus.averageBitrate
+            if (cleanExt != "M4A") {
+                audios.add(
+                    MediaFormatOption(
+                        id = "aud_${aus.itag}",
+                        label = "${aus.averageBitrate} kbps",
+                        ext = cleanExt,
+                        codec = simplifyCodec(aus.codec),
+                        sizeText = formatSize(aBytes),
+                        isAudioOnly = true,
+                        directUrl = aus.content,
+                        directAudioBytes = aBytes,
+                        thumbnailUrl = thumb,
+                        audioBitrateKbps = aus.averageBitrate
+                    )
                 )
-            )
+            }
         }
-        val baseAudio = bestOpusAudio ?: bestM4aAudio
-        val baseAudioBytes = baseAudio?.itagItem?.contentLength ?: -1L
-        audios.add(MediaFormatOption("mp3_320", "MP3 320k", "MP3", "FFmpeg", "~", true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 320))
-        audios.add(MediaFormatOption("mp3_192", "MP3 192k", "MP3", "FFmpeg", "~", true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 192))
-        audios.add(MediaFormatOption("mp3_128", "MP3 128k", "MP3", "FFmpeg", "~", true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 128))
-        audios.add(MediaFormatOption("flac_hq", "Lossless", "FLAC", "FFmpeg", "~", true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb))
+        audios.add(MediaFormatOption("flac_hq", "Lossless (Cover Art)", "FLAC", "FFmpeg", "~", true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb))
         audios.add(MediaFormatOption("wav_hq", "PCM Studio", "WAV", "FFmpeg", "~", true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb))
 
         val sortedVideos = videos
@@ -319,11 +340,12 @@ object FastExtractor {
             .sortedByDescending { it.maxHeight ?: 0 }
 
         val audios = listOf(
-            MediaFormatOption("ytdl_m4a", "Best M4A", "M4A", "AAC", "~", true, thumbnailUrl = thumb),
+            MediaFormatOption("ytdl_mp3_320", "MP3 320k (Cover Art)", "MP3", "FFmpeg", "~", true, thumbnailUrl = thumb, audioBitrateKbps = 320),
+            MediaFormatOption("ytdl_m4a", "Best M4A (Cover Art)", "M4A", "AAC", "~", true, thumbnailUrl = thumb),
+            MediaFormatOption("ytdl_mp3_192", "MP3 192k (Cover Art)", "MP3", "FFmpeg", "~", true, thumbnailUrl = thumb, audioBitrateKbps = 192),
+            MediaFormatOption("ytdl_mp3_128", "MP3 128k (Cover Art)", "MP3", "FFmpeg", "~", true, thumbnailUrl = thumb, audioBitrateKbps = 128),
             MediaFormatOption("ytdl_opus", "Best Opus", "OPUS", "Opus", "~", true, thumbnailUrl = thumb),
-            MediaFormatOption("ytdl_mp3_320", "MP3 320k", "MP3", "FFmpeg", "~", true, thumbnailUrl = thumb, audioBitrateKbps = 320),
-            MediaFormatOption("ytdl_mp3_128", "MP3 128k", "MP3", "FFmpeg", "~", true, thumbnailUrl = thumb, audioBitrateKbps = 128),
-            MediaFormatOption("ytdl_flac", "Lossless", "FLAC", "FFmpeg", "~", true, thumbnailUrl = thumb),
+            MediaFormatOption("ytdl_flac", "Lossless (Cover Art)", "FLAC", "FFmpeg", "~", true, thumbnailUrl = thumb),
             MediaFormatOption("ytdl_wav", "PCM Studio", "WAV", "FFmpeg", "~", true, thumbnailUrl = thumb)
         )
 
