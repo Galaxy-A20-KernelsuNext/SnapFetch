@@ -18,10 +18,13 @@ data class MediaFormatOption(
     val isAudioOnly: Boolean,
     val maxHeight: Int? = null,
     val directUrl: String? = null,
+    val directAudioUrl: String? = null,
+    val directVideoBytes: Long = -1L,
+    val directAudioBytes: Long = -1L,
+    val thumbnailUrl: String = "",
     val audioBitrateKbps: Int = 320,
     val isMuxed: Boolean = false
 ) {
-    /** স্মার্ট yt-dlp কোডেক + রেজোলিউশন ফলব্যাক স্ট্রিং */
     fun buildYtDlpSelector(): String {
         if (isAudioOnly) {
             return when (ext.uppercase()) {
@@ -142,10 +145,10 @@ object FastExtractor {
             try {
                 extractWithNewPipe(url)
             } catch (_: Exception) {
-                extractWithYtDlp(context, url, isYt = true)
+                extractWithYtDlp(context, url)
             }
         } else {
-            extractWithYtDlp(context, url, isYt = false)
+            extractWithYtDlp(context, url)
         }
 
         synchronized(memoryCache) { memoryCache[key] = result }
@@ -163,33 +166,36 @@ object FastExtractor {
 
         val videos = mutableListOf<MediaFormatOption>()
 
-        // ১) Muxed স্ট্রিম (0.2s ইনস্ট্যান্ট ডাউনলোডের জন্য directUrl সহ)
         info.videoStreams.forEach { vs ->
             val h = vs.resolution?.filter { it.isDigit() }?.toIntOrNull()
             val fpsText = if (vs.fps > 30) "${vs.fps}" else ""
+            val vBytes = vs.itagItem?.contentLength ?: -1L
             videos.add(
                 MediaFormatOption(
                     id = "mux_${vs.itag}",
                     label = "${vs.resolution}$fpsText",
                     ext = vs.format?.suffix?.uppercase() ?: "MP4",
                     codec = simplifyCodec(vs.codec),
-                    sizeText = formatSize(vs.itagItem?.contentLength ?: -1L),
+                    sizeText = formatSize(vBytes),
                     isAudioOnly = false,
                     maxHeight = h,
                     directUrl = vs.content,
+                    directVideoBytes = vBytes,
+                    thumbnailUrl = thumb,
                     isMuxed = true
                 )
             )
         }
 
-        // ২) সব DASH স্ট্রিম: MP4, WEBM, MKV + H.264, VP9, AV1 (144p -> 4K/8K)
         info.videoOnlyStreams.forEach { vs ->
             val h = vs.resolution?.filter { it.isDigit() }?.toIntOrNull()
             val fpsText = if (vs.fps > 30) "${vs.fps}" else ""
             val rawExt = vs.format?.suffix?.uppercase() ?: "MP4"
             val codecName = simplifyCodec(vs.codec)
-            val matchedAudio = if (rawExt == "MP4") bestM4aAudio else bestOpusAudio
-            val totalBytes = (vs.itagItem?.contentLength ?: 0L) + (matchedAudio?.itagItem?.contentLength ?: 0L)
+            val matchedAudio = if (rawExt == "MP4") (bestM4aAudio ?: bestOpusAudio) else (bestOpusAudio ?: bestM4aAudio)
+            val vBytes = vs.itagItem?.contentLength ?: 0L
+            val aBytes = matchedAudio?.itagItem?.contentLength ?: 0L
+            val totalBytes = vBytes + aBytes
             val sizeStr = if (totalBytes > 0) formatSize(totalBytes) else "Auto"
 
             videos.add(
@@ -200,10 +206,14 @@ object FastExtractor {
                     codec = codecName,
                     sizeText = sizeStr,
                     isAudioOnly = false,
-                    maxHeight = h
+                    maxHeight = h,
+                    directUrl = vs.content,
+                    directAudioUrl = matchedAudio?.content,
+                    directVideoBytes = vBytes,
+                    directAudioBytes = aBytes,
+                    thumbnailUrl = thumb
                 )
             )
-            // WEBM স্ট্রিমগুলো MKV হিসেবেও দেখানো (যাতে থাম্বনেইল/সাবটাইটেল সহজে এম্বেড হয়)
             if (rawExt == "WEBM" && (h ?: 0) >= 720) {
                 videos.add(
                     MediaFormatOption(
@@ -213,7 +223,12 @@ object FastExtractor {
                         codec = codecName,
                         sizeText = sizeStr,
                         isAudioOnly = false,
-                        maxHeight = h
+                        maxHeight = h,
+                        directUrl = vs.content,
+                        directAudioUrl = matchedAudio?.content,
+                        directVideoBytes = vBytes,
+                        directAudioBytes = aBytes,
+                        thumbnailUrl = thumb
                     )
                 )
             }
@@ -221,24 +236,29 @@ object FastExtractor {
 
         val audios = mutableListOf<MediaFormatOption>()
         info.audioStreams.sortedByDescending { it.averageBitrate }.forEach { aus ->
+            val aBytes = aus.itagItem?.contentLength ?: -1L
             audios.add(
                 MediaFormatOption(
                     id = "aud_${aus.itag}",
                     label = "${aus.averageBitrate} kbps",
                     ext = aus.format?.suffix?.uppercase() ?: "M4A",
                     codec = simplifyCodec(aus.codec),
-                    sizeText = formatSize(aus.itagItem?.contentLength ?: -1L),
+                    sizeText = formatSize(aBytes),
                     isAudioOnly = true,
                     directUrl = aus.content,
+                    directAudioBytes = aBytes,
+                    thumbnailUrl = thumb,
                     audioBitrateKbps = aus.averageBitrate
                 )
             )
         }
-        audios.add(MediaFormatOption("mp3_320", "MP3 320k", "MP3", "FFmpeg", "~", true, audioBitrateKbps = 320))
-        audios.add(MediaFormatOption("mp3_192", "MP3 192k", "MP3", "FFmpeg", "~", true, audioBitrateKbps = 192))
-        audios.add(MediaFormatOption("mp3_128", "MP3 128k", "MP3", "FFmpeg", "~", true, audioBitrateKbps = 128))
-        audios.add(MediaFormatOption("flac_hq", "Lossless", "FLAC", "FFmpeg", "~", true))
-        audios.add(MediaFormatOption("wav_hq", "PCM Studio", "WAV", "FFmpeg", "~", true))
+        val baseAudio = bestOpusAudio ?: bestM4aAudio
+        val baseAudioBytes = baseAudio?.itagItem?.contentLength ?: -1L
+        audios.add(MediaFormatOption("mp3_320", "MP3 320k", "MP3", "FFmpeg", "~", true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 320))
+        audios.add(MediaFormatOption("mp3_192", "MP3 192k", "MP3", "FFmpeg", "~", true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 192))
+        audios.add(MediaFormatOption("mp3_128", "MP3 128k", "MP3", "FFmpeg", "~", true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 128))
+        audios.add(MediaFormatOption("flac_hq", "Lossless", "FLAC", "FFmpeg", "~", true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb))
+        audios.add(MediaFormatOption("wav_hq", "PCM Studio", "WAV", "FFmpeg", "~", true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb))
 
         val sortedVideos = videos
             .distinctBy { "${it.label}_${it.ext}_${it.codec}" }
@@ -258,18 +278,19 @@ object FastExtractor {
         )
     }
 
-    private fun extractWithYtDlp(context: Context, url: String, isYt: Boolean): ExtractedMedia {
+    private fun extractWithYtDlp(context: Context, url: String): ExtractedMedia {
         val req = YoutubeDLRequest(url).apply {
             addOption("--no-playlist")
+            val qjs = File(context.applicationInfo.nativeLibraryDir, "libqjs.so")
+            if (qjs.exists()) addOption("--js-runtimes", "quickjs:${qjs.absolutePath}")
             val cookieFile = File(context.filesDir, "yt_cookies.txt")
             if (cookieFile.exists() && cookieFile.length() > 20L) {
                 addOption("--cookies", cookieFile.absolutePath)
-            } else if (isYt) {
-                addOption("--extractor-args", "youtube:player_client=tv,android_vr,web_safari")
             }
         }
 
         val info = YoutubeDL.getInstance().getInfo(req)
+        val thumb = info.thumbnail ?: ""
 
         val videos = info.formats.orEmpty()
             .filter { !it.vcodec.isNullOrEmpty() && it.vcodec != "none" && it.height > 0 }
@@ -279,7 +300,7 @@ object FastExtractor {
                 val codec = simplifyCodec(f.vcodec)
                 val isMuxed = !f.acodec.isNullOrEmpty() && f.acodec != "none"
                 MediaFormatOption(
-                    id = "yt_${f.height}_${fps}_${ext}_$codec",
+                    id = "yt_${f.formatId}_${f.height}",
                     label = "${f.height}p$fps",
                     ext = ext,
                     codec = codec,
@@ -287,6 +308,7 @@ object FastExtractor {
                     isAudioOnly = false,
                     maxHeight = f.height,
                     directUrl = if (isMuxed) f.url else null,
+                    thumbnailUrl = thumb,
                     isMuxed = isMuxed
                 )
             }
@@ -294,18 +316,18 @@ object FastExtractor {
             .sortedByDescending { it.maxHeight ?: 0 }
 
         val audios = listOf(
-            MediaFormatOption("ytdl_m4a", "Best M4A", "M4A", "AAC", "~", true),
-            MediaFormatOption("ytdl_opus", "Best Opus", "OPUS", "Opus", "~", true),
-            MediaFormatOption("ytdl_mp3_320", "MP3 320k", "MP3", "FFmpeg", "~", true, audioBitrateKbps = 320),
-            MediaFormatOption("ytdl_mp3_128", "MP3 128k", "MP3", "FFmpeg", "~", true, audioBitrateKbps = 128),
-            MediaFormatOption("ytdl_flac", "Lossless", "FLAC", "FFmpeg", "~", true),
-            MediaFormatOption("ytdl_wav", "PCM Studio", "WAV", "FFmpeg", "~", true)
+            MediaFormatOption("ytdl_m4a", "Best M4A", "M4A", "AAC", "~", true, thumbnailUrl = thumb),
+            MediaFormatOption("ytdl_opus", "Best Opus", "OPUS", "Opus", "~", true, thumbnailUrl = thumb),
+            MediaFormatOption("ytdl_mp3_320", "MP3 320k", "MP3", "FFmpeg", "~", true, thumbnailUrl = thumb, audioBitrateKbps = 320),
+            MediaFormatOption("ytdl_mp3_128", "MP3 128k", "MP3", "FFmpeg", "~", true, thumbnailUrl = thumb, audioBitrateKbps = 128),
+            MediaFormatOption("ytdl_flac", "Lossless", "FLAC", "FFmpeg", "~", true, thumbnailUrl = thumb),
+            MediaFormatOption("ytdl_wav", "PCM Studio", "WAV", "FFmpeg", "~", true, thumbnailUrl = thumb)
         )
 
         return ExtractedMedia(
             title = info.title ?: "Media",
             uploader = info.uploader ?: "",
-            thumbnailUrl = info.thumbnail ?: "",
+            thumbnailUrl = thumb,
             durationSec = info.duration.toLong(),
             videoOptions = videos.ifEmpty { defaultFallbackVideos() },
             audioOptions = audios
