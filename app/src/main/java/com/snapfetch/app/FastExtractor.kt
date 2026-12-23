@@ -5,6 +5,11 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import java.io.File
@@ -58,12 +63,17 @@ data class ExtractedMedia(
     val audioOptions: List<MediaFormatOption>
 )
 
-data class PlaylistEntryItem(
-    val title: String,
-    val url: String
-)
+data class PlaylistEntryItem(val title: String, val url: String)
 
 object FastExtractor {
+
+    private const val VISIONOS_UA =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+    private const val IOS_UA =
+        "com.google.ios.youtube/21.03.2 (iPhone16,2; U; CPU iOS 18_7_2 like Mac OS X)"
+
+    @Volatile private var cachedVisitorData: String? = null
+    @Volatile private var visitorFetchedAtMs: Long = 0L
 
     private val memoryCache = object : LinkedHashMap<String, ExtractedMedia>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ExtractedMedia>?): Boolean = size > 30
@@ -79,35 +89,21 @@ object FastExtractor {
         }
     }
 
-    fun extractAllUrls(raw: String): List<String> {
-        return Regex("https?://\\S+")
-            .findAll(raw)
-            .map { normalizeUrl(it.value) }
-            .distinct()
-            .toList()
-    }
+    fun extractAllUrls(raw: String): List<String> =
+        Regex("https?://\\S+").findAll(raw).map { normalizeUrl(it.value) }.distinct().toList()
 
-    fun isPlaylistUrl(url: String): Boolean {
-        return url.contains("list=", true) || url.contains("/playlist", true)
-    }
+    fun isPlaylistUrl(url: String): Boolean =
+        url.contains("list=", true) || url.contains("/playlist", true)
 
-    private fun isYouTube(url: String): Boolean {
-        return url.contains("youtube.com", true) ||
-               url.contains("youtu.be", true) ||
-               url.contains("youtube-nocookie.com", true)
-    }
+    private fun isYouTube(url: String): Boolean =
+        url.contains("youtube.com", true) || url.contains("youtu.be", true) || url.contains("youtube-nocookie.com", true)
+
+    private fun extractYouTubeId(url: String): String? =
+        Regex("(?:v=|youtu\\.be/|shorts/|live/)([A-Za-z0-9_-]{11})").find(url)?.groupValues?.get(1)
 
     fun quickDefaultOption(): MediaFormatOption {
         val h = SettingsStore.quickVideoHeight.value
-        return MediaFormatOption(
-            id = "quick_$h",
-            label = "${h}p",
-            ext = "MP4",
-            codec = "H.264",
-            sizeText = "Auto",
-            isAudioOnly = false,
-            maxHeight = h
-        )
+        return MediaFormatOption("quick_$h", "${h}p", "MP4", "H.264", "Auto", false, h)
     }
 
     suspend fun extractPlaylistEntries(context: Context, url: String): List<PlaylistEntryItem> = withContext(Dispatchers.IO) {
@@ -118,20 +114,15 @@ object FastExtractor {
             addOption("--skip-download")
             addOption("--print", "%(title)s|||%(webpage_url,url)s")
             val cookieFile = File(context.filesDir, "yt_cookies.txt")
-            if (cookieFile.exists() && cookieFile.length() > 20L) {
-                addOption("--cookies", cookieFile.absolutePath)
-            }
+            if (cookieFile.exists() && cookieFile.length() > 20L) addOption("--cookies", cookieFile.absolutePath)
         }
         YoutubeDL.getInstance().execute(req, "pl_${System.currentTimeMillis()}") { _, _, line ->
             if (line.contains("|||")) {
                 val parts = line.split("|||", limit = 2)
                 val title = parts[0].trim().ifBlank { "Playlist Item" }
                 val itemUrl = parts.getOrNull(1)?.trim().orEmpty()
-                if (itemUrl.startsWith("http")) {
-                    entries.add(PlaylistEntryItem(title, itemUrl))
-                } else if (itemUrl.length == 11 && isYouTube(url)) {
-                    entries.add(PlaylistEntryItem(title, "https://www.youtube.com/watch?v=$itemUrl"))
-                }
+                if (itemUrl.startsWith("http")) entries.add(PlaylistEntryItem(title, itemUrl))
+                else if (itemUrl.length == 11 && isYouTube(url)) entries.add(PlaylistEntryItem(title, "https://www.youtube.com/watch?v=$itemUrl"))
             }
         }
         entries
@@ -140,33 +131,250 @@ object FastExtractor {
     suspend fun extract(context: Context, rawUrl: String): ExtractedMedia = withContext(Dispatchers.IO) {
         val url = normalizeUrl(rawUrl)
         val key = SettingsStore.canonicalUrlKey(url)
-        synchronized(memoryCache) { memoryCache[key] }?.let { return@withContext it }
+        synchronized(memoryCache) { memoryCache[key] }?.let {
+            DebugLog.log("Fetch", "Cache hit (0ms)")
+            return@withContext it
+        }
 
-        val useNewPipe = isYouTube(url) && !SettingsStore.preferYtDlpEngine.value
-        val result = if (useNewPipe) {
-            try {
-                extractWithNewPipe(url)
-            } catch (_: Exception) {
-                extractWithYtDlpSafe(context, url, isYt = true)
+        val t0 = System.currentTimeMillis()
+        val cookieFile = File(context.filesDir, "yt_cookies.txt")
+        val hasCookies = cookieFile.exists() && cookieFile.length() > 20L
+        val useFastYt = isYouTube(url) && !SettingsStore.preferYtDlpEngine.value
+
+        val result = if (useFastYt) {
+            val ytId = extractYouTubeId(url)
+            val fromInnerTube = if (ytId != null && !hasCookies) extractWithInnerTube(ytId) else null
+            fromInnerTube ?: try {
+                val np = extractWithNewPipe(url)
+                DebugLog.log("Fetch", "NewPipe OK in ${System.currentTimeMillis() - t0}ms")
+                np
+            } catch (e: Exception) {
+                DebugLog.log("Fetch", "NewPipe fail (${e.message?.take(40)}), trying yt-dlp")
+                extractWithYtDlpSafe(context, url)
             }
         } else {
-            extractWithYtDlpSafe(context, url, isYt = isYouTube(url))
+            extractWithYtDlpSafe(context, url)
         }
 
         synchronized(memoryCache) { memoryCache[key] = result }
         result
     }
 
+    private fun getOrFetchVisionOsVisitorData(http: OkHttpClient): String? {
+        val now = System.currentTimeMillis()
+        if (cachedVisitorData != null && now - visitorFetchedAtMs < 12L * 60 * 60 * 1000) return cachedVisitorData
+        return try {
+            val body = JSONObject().apply {
+                put("context", JSONObject().apply {
+                    put("client", JSONObject().apply {
+                        put("clientName", "VISIONOS")
+                        put("clientVersion", "1.02")
+                        put("deviceMake", "Apple")
+                        put("deviceModel", "RealityDevice17,1")
+                        put("osName", "visionOS")
+                        put("hl", "en")
+                        put("gl", "US")
+                    })
+                })
+            }.toString()
+            val req = Request.Builder()
+                .url("https://youtubei.googleapis.com/youtubei/v1/visitor_id?prettyPrint=false")
+                .post(body.toRequestBody("application/json".toMediaType()))
+                .header("User-Agent", VISIONOS_UA)
+                .header("X-YouTube-Client-Name", "101")
+                .header("X-YouTube-Client-Version", "1.02")
+                .build()
+            http.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return null
+                val vd = JSONObject(res.body?.string().orEmpty())
+                    .optJSONObject("responseContext")?.optString("visitorData")?.takeIf { it.isNotBlank() }
+                if (vd != null) {
+                    cachedVisitorData = vd
+                    visitorFetchedAtMs = now
+                }
+                vd
+            }
+        } catch (_: Exception) { null }
+    }
+
+    private fun extractWithInnerTube(videoId: String): ExtractedMedia? {
+        val http = DownloaderImpl.clientOrNull() ?: OkHttpClient()
+        for (clientName in listOf("VISIONOS", "IOS")) {
+            val tStart = System.currentTimeMillis()
+            try {
+                val visitorData = if (clientName == "VISIONOS") getOrFetchVisionOsVisitorData(http) else null
+                val clientVer = if (clientName == "VISIONOS") "1.02" else "21.03.2"
+                val clientId = if (clientName == "VISIONOS") "101" else "5"
+                val ua = if (clientName == "VISIONOS") VISIONOS_UA else IOS_UA
+
+                val payload = JSONObject().apply {
+                    put("videoId", videoId)
+                    put("racyCheckOk", true)
+                    put("contentCheckOk", true)
+                    put("context", JSONObject().apply {
+                        put("client", JSONObject().apply {
+                            put("clientName", clientName)
+                            put("clientVersion", clientVer)
+                            put("deviceMake", "Apple")
+                            if (clientName == "VISIONOS") {
+                                put("deviceModel", "RealityDevice17,1")
+                                put("osName", "visionOS")
+                                put("userAgent", VISIONOS_UA)
+                            } else {
+                                put("deviceModel", "iPhone16,2")
+                                put("osName", "iPhone")
+                                put("osVersion", "18.7.2.22H124")
+                            }
+                            if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
+                            put("hl", "en")
+                            put("gl", "US")
+                        })
+                    })
+                }.toString()
+
+                val req = Request.Builder()
+                    .url("https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false")
+                    .post(payload.toRequestBody("application/json".toMediaType()))
+                    .header("User-Agent", ua)
+                    .header("Content-Type", "application/json")
+                    .header("X-YouTube-Client-Name", clientId)
+                    .header("X-YouTube-Client-Version", clientVer)
+                    .header("Origin", "https://www.youtube.com")
+                    .build()
+
+                http.newCall(req).execute().use { res ->
+                    if (!res.isSuccessful) {
+                        DebugLog.log("Fetch", "$clientName HTTP ${res.code}")
+                        return@use
+                    }
+                    val root = JSONObject(res.body?.string().orEmpty())
+                    val status = root.optJSONObject("playabilityStatus")?.optString("status")
+                    if (status != "OK") {
+                        DebugLog.log("Fetch", "$clientName status=$status")
+                        return@use
+                    }
+
+                    val details = root.optJSONObject("videoDetails") ?: return@use
+                    val streaming = root.optJSONObject("streamingData") ?: return@use
+                    val title = details.optString("title", "Video")
+                    val author = details.optString("author", "")
+                    val dur = details.optString("lengthSeconds").toLongOrNull() ?: 0L
+                    val thumbs = details.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+                    val thumb = if (thumbs != null && thumbs.length() > 0) {
+                        thumbs.getJSONObject(thumbs.length() - 1).optString("url")
+                    } else "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+
+                    val muxedArr = streaming.optJSONArray("formats")
+                    val adaptArr = streaming.optJSONArray("adaptiveFormats")
+                    val rawAudios = mutableListOf<Triple<Int, String, Triple<String, Long, String>>>()
+
+                    if (adaptArr != null) {
+                        for (i in 0 until adaptArr.length()) {
+                            val f = adaptArr.getJSONObject(i)
+                            val fUrl = f.optString("url")
+                            val mime = f.optString("mimeType")
+                            if (fUrl.isBlank() || !mime.startsWith("audio/")) continue
+                            val audioTrack = f.optJSONObject("audioTrack")
+                            if (audioTrack != null && !audioTrack.optBoolean("audioIsDefault", true)) continue
+                            val rawExt = mime.substringAfter("/").substringBefore(";").trim().uppercase()
+                            val cleanExt = if (rawExt == "WEBM") "OPUS" else if (rawExt == "MP4") "M4A" else rawExt
+                            val codec = simplifyCodec(mime.substringAfter("codecs=\"", "").substringBefore("\""))
+                            val kbps = ((f.optInt("averageBitrate").takeIf { it > 0 } ?: f.optInt("bitrate")) / 1000).coerceAtLeast(48)
+                            val bytes = f.optString("contentLength").toLongOrNull() ?: -1L
+                            rawAudios.add(Triple(kbps, cleanExt, Triple(fUrl, bytes, codec)))
+                        }
+                    }
+
+                    val bestM4a = rawAudios.filter { it.second == "M4A" }.maxByOrNull { it.first }
+                    val bestAnyAudio = rawAudios.maxByOrNull { it.first } ?: run {
+                        DebugLog.log("Fetch", "$clientName no direct audio url")
+                        return@use
+                    }
+
+                    val videos = mutableListOf<MediaFormatOption>()
+                    if (muxedArr != null) {
+                        for (i in 0 until muxedArr.length()) {
+                            val f = muxedArr.getJSONObject(i)
+                            val fUrl = f.optString("url")
+                            val h = f.optInt("height")
+                            if (fUrl.isBlank() || h <= 0) continue
+                            val fps = f.optInt("fps", 30)
+                            val fpsText = if (fps > 30) "$fps" else ""
+                            val mime = f.optString("mimeType")
+                            val ext = mime.substringAfter("/").substringBefore(";").trim().uppercase()
+                            val codec = simplifyCodec(mime.substringAfter("codecs=\"", "").substringBefore(","))
+                            val bytes = f.optString("contentLength").toLongOrNull() ?: -1L
+                            val kbps = f.optInt("bitrate") / 1000
+                            videos.add(
+                                MediaFormatOption("it_mux_${f.optInt("itag")}", "${h}p$fpsText", ext, codec, formatSizeWithEst(bytes, estimateBytes(kbps, dur)), false, h, fUrl, directVideoBytes = bytes, thumbnailUrl = thumb, isMuxed = true)
+                            )
+                        }
+                    }
+
+                    if (adaptArr != null) {
+                        for (i in 0 until adaptArr.length()) {
+                            val f = adaptArr.getJSONObject(i)
+                            val fUrl = f.optString("url")
+                            val mime = f.optString("mimeType")
+                            val h = f.optInt("height")
+                            if (fUrl.isBlank() || !mime.startsWith("video/") || h <= 0) continue
+                            val fps = f.optInt("fps", 30)
+                            val fpsText = if (fps > 30) "$fps" else ""
+                            val rawExt = mime.substringAfter("/").substringBefore(";").trim().uppercase()
+                            val codec = simplifyCodec(mime.substringAfter("codecs=\"", "").substringBefore("\""))
+                            val matchedAud = if (rawExt == "MP4") (bestM4a ?: bestAnyAudio) else bestAnyAudio
+                            val vBytes = f.optString("contentLength").toLongOrNull() ?: -1L
+                            val aBytes = matchedAud.third.second
+                            val exactTotal = if (vBytes > 0 && aBytes > 0) vBytes + aBytes else -1L
+                            val estV = if (vBytes > 0) vBytes else estimateBytes(f.optInt("bitrate") / 1000, dur)
+                            val estA = if (aBytes > 0) aBytes else estimateBytes(matchedAud.first, dur)
+                            val sizeStr = formatSizeWithEst(exactTotal, if (estV > 0 && estA > 0) estV + estA else -1L)
+
+                            videos.add(MediaFormatOption("it_dash_${h}_${fpsText}_${rawExt}_$codec", "${h}p$fpsText", rawExt, codec, sizeStr, false, h, fUrl, matchedAud.third.first, vBytes, aBytes, thumb))
+                            if (rawExt == "WEBM" && h >= 720) {
+                                videos.add(MediaFormatOption("it_mkv_${h}_${fpsText}_$codec", "${h}p$fpsText", "MKV", codec, sizeStr, false, h, fUrl, matchedAud.third.first, vBytes, aBytes, thumb))
+                            }
+                        }
+                    }
+
+                    if (videos.isEmpty()) {
+                        DebugLog.log("Fetch", "$clientName no direct video url")
+                        return@use
+                    }
+
+                    val baseAud = bestM4a ?: bestAnyAudio
+                    val audios = mutableListOf<MediaFormatOption>()
+                    audios.add(MediaFormatOption("mp3_320", "MP3 320k (Cover Art)", "MP3", "FFmpeg", formatEstOnly(320, dur), true, directUrl = baseAud.third.first, directAudioBytes = baseAud.third.second, thumbnailUrl = thumb, audioBitrateKbps = 320))
+                    if (bestM4a != null) {
+                        audios.add(MediaFormatOption("it_m4a_${bestM4a.first}", "${bestM4a.first} kbps (Cover Art)", "M4A", "AAC", formatSizeWithEst(bestM4a.third.second, estimateBytes(bestM4a.first, dur)), true, directUrl = bestM4a.third.first, directAudioBytes = bestM4a.third.second, thumbnailUrl = thumb, audioBitrateKbps = bestM4a.first))
+                    }
+                    audios.add(MediaFormatOption("mp3_192", "MP3 192k (Cover Art)", "MP3", "FFmpeg", formatEstOnly(192, dur), true, directUrl = baseAud.third.first, directAudioBytes = baseAud.third.second, thumbnailUrl = thumb, audioBitrateKbps = 192))
+                    audios.add(MediaFormatOption("mp3_128", "MP3 128k (Cover Art)", "MP3", "FFmpeg", formatEstOnly(128, dur), true, directUrl = baseAud.third.first, directAudioBytes = baseAud.third.second, thumbnailUrl = thumb, audioBitrateKbps = 128))
+                    rawAudios.sortedByDescending { it.first }.filter { it.second != "M4A" }.forEach { (kbps, ext, data) ->
+                        audios.add(MediaFormatOption("it_aud_${kbps}_$ext", "$kbps kbps", ext, data.third, formatSizeWithEst(data.second, estimateBytes(kbps, dur)), true, directUrl = data.first, directAudioBytes = data.second, thumbnailUrl = thumb, audioBitrateKbps = kbps))
+                    }
+                    audios.add(MediaFormatOption("flac_hq", "Lossless (Cover Art)", "FLAC", "FFmpeg", formatEstOnly(850, dur), true, directUrl = baseAud.third.first, directAudioBytes = baseAud.third.second, thumbnailUrl = thumb))
+                    audios.add(MediaFormatOption("wav_hq", "PCM Studio", "WAV", "FFmpeg", formatEstOnly(1411, dur), true, directUrl = baseAud.third.first, directAudioBytes = baseAud.third.second, thumbnailUrl = thumb))
+
+                    val sortedVideos = videos.distinctBy { "${it.label}_${it.ext}_${it.codec}" }
+                        .sortedWith(compareByDescending<MediaFormatOption> { it.maxHeight ?: 0 }.thenBy { it.ext }.thenBy { it.codec })
+
+                    DebugLog.log("Fetch", "$clientName OK in ${System.currentTimeMillis() - tStart}ms (${sortedVideos.size}v)")
+                    return ExtractedMedia(title, author, thumb, dur, sortedVideos, audios.distinctBy { "${it.label}_${it.ext}" })
+                }
+            } catch (e: Exception) {
+                DebugLog.log("Fetch", "$clientName err: ${e.message?.take(45)}")
+            }
+        }
+        return null
+    }
+
     private fun extractWithNewPipe(url: String): ExtractedMedia {
         val info = StreamInfo.getInfo(ServiceList.YouTube, url)
         val thumb = info.thumbnails.maxByOrNull { it.width }?.url.orEmpty()
         val dur = info.duration
-
-        val bestM4aAudio = info.audioStreams
-            .filter { it.format?.suffix == "m4a" }
-            .maxByOrNull { it.averageBitrate }
+        val bestM4aAudio = info.audioStreams.filter { it.format?.suffix == "m4a" }.maxByOrNull { it.averageBitrate }
         val bestOpusAudio = info.audioStreams.maxByOrNull { it.averageBitrate }
-
         val videos = mutableListOf<MediaFormatOption>()
 
         info.videoStreams.forEach { vs ->
@@ -174,22 +382,7 @@ object FastExtractor {
             val fpsText = if (vs.fps > 30) "${vs.fps}" else ""
             val vBytes = vs.itagItem?.contentLength ?: -1L
             val kbps = (vs.bitrate / 1000).takeIf { it > 0 } ?: ((vs.itagItem?.bitrate ?: 0) / 1000)
-            val estVBytes = if (vBytes > 0) vBytes else estimateBytes(kbps, dur)
-            videos.add(
-                MediaFormatOption(
-                    id = "mux_${vs.itag}",
-                    label = "${vs.resolution}$fpsText",
-                    ext = vs.format?.suffix?.uppercase() ?: "MP4",
-                    codec = simplifyCodec(vs.codec),
-                    sizeText = formatSizeWithEst(vBytes, estVBytes),
-                    isAudioOnly = false,
-                    maxHeight = h,
-                    directUrl = vs.content,
-                    directVideoBytes = vBytes,
-                    thumbnailUrl = thumb,
-                    isMuxed = true
-                )
-            )
+            videos.add(MediaFormatOption("mux_${vs.itag}", "${vs.resolution}$fpsText", vs.format?.suffix?.uppercase() ?: "MP4", simplifyCodec(vs.codec), formatSizeWithEst(vBytes, estimateBytes(kbps, dur)), false, h, vs.content, directVideoBytes = vBytes, thumbnailUrl = thumb, isMuxed = true))
         }
 
         info.videoOnlyStreams.forEach { vs ->
@@ -201,73 +394,26 @@ object FastExtractor {
             val vBytes = vs.itagItem?.contentLength ?: -1L
             val aBytes = matchedAudio?.itagItem?.contentLength ?: -1L
             val exactTotal = if (vBytes > 0 && aBytes > 0) vBytes + aBytes else -1L
-
             val vKbps = (vs.bitrate / 1000).takeIf { it > 0 } ?: ((vs.itagItem?.bitrate ?: 0) / 1000)
             val aKbps = matchedAudio?.averageBitrate?.takeIf { it > 0 } ?: 128
             val estV = if (vBytes > 0) vBytes else estimateBytes(vKbps, dur)
             val estA = if (aBytes > 0) aBytes else estimateBytes(aKbps, dur)
-            val estTotal = if (estV > 0 && estA > 0) estV + estA else -1L
-            val sizeStr = formatSizeWithEst(exactTotal, estTotal)
+            val sizeStr = formatSizeWithEst(exactTotal, if (estV > 0 && estA > 0) estV + estA else -1L)
 
-            videos.add(
-                MediaFormatOption(
-                    id = "dash_${h}_${fpsText}_${rawExt}_$codecName",
-                    label = "${vs.resolution}$fpsText",
-                    ext = rawExt,
-                    codec = codecName,
-                    sizeText = sizeStr,
-                    isAudioOnly = false,
-                    maxHeight = h,
-                    directUrl = vs.content,
-                    directAudioUrl = matchedAudio?.content,
-                    directVideoBytes = vBytes,
-                    directAudioBytes = aBytes,
-                    thumbnailUrl = thumb
-                )
-            )
+            videos.add(MediaFormatOption("dash_${h}_${fpsText}_${rawExt}_$codecName", "${vs.resolution}$fpsText", rawExt, codecName, sizeStr, false, h, vs.content, matchedAudio?.content, vBytes, aBytes, thumb))
             if (rawExt == "WEBM" && (h ?: 0) >= 720) {
-                videos.add(
-                    MediaFormatOption(
-                        id = "mkv_${h}_${fpsText}_$codecName",
-                        label = "${vs.resolution}$fpsText",
-                        ext = "MKV",
-                        codec = codecName,
-                        sizeText = sizeStr,
-                        isAudioOnly = false,
-                        maxHeight = h,
-                        directUrl = vs.content,
-                        directAudioUrl = matchedAudio?.content,
-                        directVideoBytes = vBytes,
-                        directAudioBytes = aBytes,
-                        thumbnailUrl = thumb
-                    )
-                )
+                videos.add(MediaFormatOption("mkv_${h}_${fpsText}_$codecName", "${vs.resolution}$fpsText", "MKV", codecName, sizeStr, false, h, vs.content, matchedAudio?.content, vBytes, aBytes, thumb))
             }
         }
 
         val audios = mutableListOf<MediaFormatOption>()
         val baseAudio = bestM4aAudio ?: bestOpusAudio
         val baseAudioBytes = baseAudio?.itagItem?.contentLength ?: -1L
-
         audios.add(MediaFormatOption("mp3_320", "MP3 320k (Cover Art)", "MP3", "FFmpeg", formatEstOnly(320, dur), true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 320))
         if (bestM4aAudio != null) {
             val m4aKbps = bestM4aAudio.averageBitrate.takeIf { it > 0 } ?: ((bestM4aAudio.itagItem?.bitrate ?: 128000) / 1000)
             val m4aBytes = bestM4aAudio.itagItem?.contentLength ?: -1L
-            val estM4a = estimateBytes(m4aKbps, dur)
-            audios.add(
-                MediaFormatOption(
-                    id = "aud_${bestM4aAudio.itag}",
-                    label = "$m4aKbps kbps (Cover Art)",
-                    ext = "M4A",
-                    codec = "AAC",
-                    sizeText = formatSizeWithEst(m4aBytes, estM4a),
-                    isAudioOnly = true,
-                    directUrl = bestM4aAudio.content,
-                    directAudioBytes = m4aBytes,
-                    thumbnailUrl = thumb,
-                    audioBitrateKbps = m4aKbps
-                )
-            )
+            audios.add(MediaFormatOption("aud_${bestM4aAudio.itag}", "$m4aKbps kbps (Cover Art)", "M4A", "AAC", formatSizeWithEst(m4aBytes, estimateBytes(m4aKbps, dur)), true, directUrl = bestM4aAudio.content, directAudioBytes = m4aBytes, thumbnailUrl = thumb, audioBitrateKbps = m4aKbps))
         }
         audios.add(MediaFormatOption("mp3_192", "MP3 192k (Cover Art)", "MP3", "FFmpeg", formatEstOnly(192, dur), true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 192))
         audios.add(MediaFormatOption("mp3_128", "MP3 128k (Cover Art)", "MP3", "FFmpeg", formatEstOnly(128, dur), true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 128))
@@ -275,61 +421,36 @@ object FastExtractor {
         info.audioStreams.sortedByDescending { it.averageBitrate }.forEach { aus ->
             val aKbps = aus.averageBitrate.takeIf { it > 0 } ?: ((aus.itagItem?.bitrate ?: 128000) / 1000)
             val aBytes = aus.itagItem?.contentLength ?: -1L
-            val estA = estimateBytes(aKbps, dur)
             val rawSuffix = aus.format?.suffix?.lowercase() ?: "m4a"
             val cleanExt = if (rawSuffix == "webm") "OPUS" else rawSuffix.uppercase()
             if (cleanExt != "M4A") {
-                audios.add(
-                    MediaFormatOption(
-                        id = "aud_${aus.itag}",
-                        label = "$aKbps kbps",
-                        ext = cleanExt,
-                        codec = simplifyCodec(aus.codec),
-                        sizeText = formatSizeWithEst(aBytes, estA),
-                        isAudioOnly = true,
-                        directUrl = aus.content,
-                        directAudioBytes = aBytes,
-                        thumbnailUrl = thumb,
-                        audioBitrateKbps = aKbps
-                    )
-                )
+                audios.add(MediaFormatOption("aud_${aus.itag}", "$aKbps kbps", cleanExt, simplifyCodec(aus.codec), formatSizeWithEst(aBytes, estimateBytes(aKbps, dur)), true, directUrl = aus.content, directAudioBytes = aBytes, thumbnailUrl = thumb, audioBitrateKbps = aKbps))
             }
         }
         audios.add(MediaFormatOption("flac_hq", "Lossless (Cover Art)", "FLAC", "FFmpeg", formatEstOnly(850, dur), true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb))
         audios.add(MediaFormatOption("wav_hq", "PCM Studio", "WAV", "FFmpeg", formatEstOnly(1411, dur), true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb))
 
-        val sortedVideos = videos
-            .distinctBy { "${it.label}_${it.ext}_${it.codec}" }
-            .sortedWith(
-                compareByDescending<MediaFormatOption> { it.maxHeight ?: 0 }
-                    .thenBy { it.ext }
-                    .thenBy { it.codec }
-            )
+        val sortedVideos = videos.distinctBy { "${it.label}_${it.ext}_${it.codec}" }
+            .sortedWith(compareByDescending<MediaFormatOption> { it.maxHeight ?: 0 }.thenBy { it.ext }.thenBy { it.codec })
 
-        return ExtractedMedia(
-            title = info.name ?: "Video",
-            uploader = info.uploaderName ?: "",
-            thumbnailUrl = thumb,
-            durationSec = dur,
-            videoOptions = sortedVideos.ifEmpty { defaultFallbackVideos() },
-            audioOptions = audios.distinctBy { "${it.label}_${it.ext}" }
-        )
+        return ExtractedMedia(info.name ?: "Video", info.uploaderName ?: "", thumb, dur, sortedVideos.ifEmpty { defaultFallbackVideos() }, audios.distinctBy { "${it.label}_${it.ext}" })
     }
 
-    private fun extractWithYtDlpSafe(context: Context, url: String, isYt: Boolean): ExtractedMedia {
+    private fun extractWithYtDlpSafe(context: Context, url: String): ExtractedMedia {
         return try {
-            extractWithYtDlp(context, url, isYt)
+            extractWithYtDlp(context, url)
         } catch (e: Exception) {
             val msg = e.message.orEmpty()
             if (msg.contains("zlib", true) || msg.contains("truncated", true) || msg.contains("zip", true)) {
                 File(context.noBackupFilesDir, "youtubedl-android/yt-dlp").deleteRecursively()
                 runCatching { YoutubeDL.getInstance().init(context) }
-                extractWithYtDlp(context, url, isYt)
+                extractWithYtDlp(context, url)
             } else throw e
         }
     }
 
-    private fun extractWithYtDlp(context: Context, url: String, isYt: Boolean): ExtractedMedia {
+    private fun extractWithYtDlp(context: Context, url: String): ExtractedMedia {
+        val t0 = System.currentTimeMillis()
         App.repairYtDlpIfCorrupt(context)
         val cookieFile = File(context.filesDir, "yt_cookies.txt")
         val hasCookies = cookieFile.exists() && cookieFile.length() > 20L
@@ -337,14 +458,11 @@ object FastExtractor {
             addOption("--no-playlist")
             val qjs = File(context.applicationInfo.nativeLibraryDir, "libqjs.so")
             if (qjs.exists()) addOption("--js-runtimes", "quickjs:${qjs.absolutePath}")
-            if (hasCookies) {
-                addOption("--cookies", cookieFile.absolutePath)
-            } else if (isYt) {
-                addOption("--extractor-args", "youtube:player_client=android_vr,tv_simply")
-            }
+            if (hasCookies) addOption("--cookies", cookieFile.absolutePath)
         }
 
         val info = YoutubeDL.getInstance().getInfo(req)
+        DebugLog.log("Fetch", "yt-dlp OK in ${System.currentTimeMillis() - t0}ms")
         val thumb = info.thumbnail ?: ""
         val dur = info.duration.toLong()
 
@@ -356,19 +474,7 @@ object FastExtractor {
                 val codec = simplifyCodec(f.vcodec)
                 val isMuxed = !f.acodec.isNullOrEmpty() && f.acodec != "none"
                 val rawSz = if (f.fileSize > 0) f.fileSize else f.fileSizeApproximate
-                val estSz = estimateBytes(f.tbr.toInt(), dur)
-                MediaFormatOption(
-                    id = "yt_${f.formatId}_${f.height}",
-                    label = "${f.height}p$fps",
-                    ext = ext,
-                    codec = codec,
-                    sizeText = formatSizeWithEst(rawSz, estSz),
-                    isAudioOnly = false,
-                    maxHeight = f.height,
-                    directUrl = if (isMuxed) f.url else null,
-                    thumbnailUrl = thumb,
-                    isMuxed = isMuxed
-                )
+                MediaFormatOption("yt_${f.formatId}_${f.height}", "${f.height}p$fps", ext, codec, formatSizeWithEst(rawSz, estimateBytes(f.tbr.toInt(), dur)), false, f.height, if (isMuxed) f.url else null, thumbnailUrl = thumb, isMuxed = isMuxed)
             }
             .distinctBy { "${it.label}_${it.ext}_${it.codec}" }
             .sortedByDescending { it.maxHeight ?: 0 }
@@ -383,14 +489,7 @@ object FastExtractor {
             MediaFormatOption("ytdl_wav", "PCM Studio", "WAV", "FFmpeg", formatEstOnly(1411, dur), true, thumbnailUrl = thumb)
         )
 
-        return ExtractedMedia(
-            title = info.title ?: "Media",
-            uploader = info.uploader ?: "",
-            thumbnailUrl = thumb,
-            durationSec = dur,
-            videoOptions = videos.ifEmpty { defaultFallbackVideos() },
-            audioOptions = audios
-        )
+        return ExtractedMedia(info.title ?: "Media", info.uploader ?: "", thumb, dur, videos.ifEmpty { defaultFallbackVideos() }, audios)
     }
 
     private fun defaultFallbackVideos() = listOf(
@@ -410,26 +509,23 @@ object FastExtractor {
         else -> raw.substringBefore(".")
     }
 
-    private fun estimateBytes(bitrateKbps: Int, durationSec: Long): Long {
-        if (bitrateKbps <= 0 || durationSec <= 0) return -1L
-        return (bitrateKbps.toLong() * 1000L / 8L) * durationSec
-    }
+    private fun estimateBytes(bitrateKbps: Int, durationSec: Long): Long =
+        if (bitrateKbps <= 0 || durationSec <= 0) -1L else (bitrateKbps.toLong() * 1000L / 8L) * durationSec
 
     private fun formatEstOnly(bitrateKbps: Int, durationSec: Long): String {
         val bytes = estimateBytes(bitrateKbps, durationSec)
         return if (bytes > 0) formatSize(bytes) else "Auto"
     }
 
-    private fun formatSizeWithEst(exactBytes: Long, estBytes: Long): String {
-        if (exactBytes > 0) return formatSize(exactBytes)
-        if (estBytes > 0) return formatSize(estBytes)
-        return "Auto"
+    private fun formatSizeWithEst(exactBytes: Long, estBytes: Long): String = when {
+        exactBytes > 0 -> formatSize(exactBytes)
+        estBytes > 0 -> formatSize(estBytes)
+        else -> "Auto"
     }
 
     private fun formatSize(bytes: Long): String {
         if (bytes <= 0) return "Auto"
         val mb = bytes / (1024.0 * 1024.0)
-        return if (mb >= 1024) String.format("%.2f GB", mb / 1024.0)
-        else String.format("%.1f MB", mb)
+        return if (mb >= 1024) String.format("%.2f GB", mb / 1024.0) else String.format("%.1f MB", mb)
     }
 }
