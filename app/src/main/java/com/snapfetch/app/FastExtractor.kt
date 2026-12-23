@@ -13,6 +13,7 @@ import org.json.JSONObject
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import java.io.File
+import java.net.URLEncoder
 
 data class MediaFormatOption(
     val id: String,
@@ -71,8 +72,8 @@ object FastExtractor {
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
     private const val IOS_UA =
         "com.google.ios.youtube/21.03.2 (iPhone16,2; U; CPU iOS 18_7_2 like Mac OS X)"
-    private const val IOS_PRODUCER_UA =
-        "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+    private const val TV_UA =
+        "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
 
     @Volatile private var cachedVisitorData: String? = null
     @Volatile private var visitorFetchedAtMs: Long = 0L
@@ -139,27 +140,70 @@ object FastExtractor {
         }
 
         val t0 = System.currentTimeMillis()
-        val cookieFile = File(context.filesDir, "yt_cookies.txt")
-        val hasCookies = cookieFile.exists() && cookieFile.length() > 20L
         val useFastYt = isYouTube(url) && !SettingsStore.preferYtDlpEngine.value
 
-        val result = if (useFastYt) {
-            val ytId = extractYouTubeId(url)
-            val fromInnerTube = if (ytId != null && !hasCookies) extractWithInnerTube(ytId) else null
-            fromInnerTube ?: try {
-                val np = extractWithNewPipe(url)
-                DebugLog.log("Fetch", "NewPipe OK in ${System.currentTimeMillis() - t0}ms")
-                np
-            } catch (e: Exception) {
-                DebugLog.log("Fetch", "NewPipe fail (${e.message?.take(40)}), trying yt-dlp")
-                extractWithYtDlpSafe(context, url, isYt = true)
+        val result = when {
+            useFastYt -> {
+                val ytId = extractYouTubeId(url)
+                val fromInnerTube = if (ytId != null) extractWithInnerTube(ytId) else null
+                fromInnerTube ?: try {
+                    val np = extractWithNewPipe(url)
+                    DebugLog.log("Fetch", "NewPipe OK in ${System.currentTimeMillis() - t0}ms")
+                    np
+                } catch (e: Exception) {
+                    DebugLog.log("Fetch", "NewPipe fail (${e.message?.take(40)}), trying yt-dlp")
+                    extractWithYtDlpSafe(context, url, isYt = true)
+                }
             }
-        } else {
-            extractWithYtDlpSafe(context, url, isYt = isYouTube(url))
+            url.contains("tiktok.com", true) -> {
+                extractTikTokFast(url) ?: extractWithYtDlpSafe(context, url, isYt = false)
+            }
+            else -> extractWithYtDlpSafe(context, url, isYt = isYouTube(url))
         }
 
         synchronized(memoryCache) { memoryCache[key] = result }
         result
+    }
+
+    private fun extractTikTokFast(url: String): ExtractedMedia? {
+        val t0 = System.currentTimeMillis()
+        val http = DownloaderImpl.clientOrNull() ?: OkHttpClient()
+        return try {
+            val api = "https://www.tikwm.com/api/?url=${URLEncoder.encode(url, "UTF-8")}&hd=1"
+            val req = Request.Builder().url(api).header("User-Agent", "Mozilla/5.0").build()
+            http.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return null
+                val root = JSONObject(res.body?.string().orEmpty())
+                if (root.optInt("code") != 0) return null
+                val data = root.optJSONObject("data") ?: return null
+                val title = data.optString("title", "TikTok Video").ifBlank { "TikTok Video" }
+                val author = data.optJSONObject("author")?.optString("nickname").orEmpty()
+                val thumb = data.optString("cover")
+                val dur = data.optLong("duration", 0L)
+                val hdUrl = data.optString("hdplay").ifBlank { data.optString("play") }
+                val sdUrl = data.optString("play")
+                val musicUrl = data.optString("music")
+
+                val videos = mutableListOf<MediaFormatOption>()
+                if (hdUrl.startsWith("http")) {
+                    val sz = data.optLong("hd_size", -1L)
+                    videos.add(MediaFormatOption("tt_hd", "1080p HD (No WM)", "MP4", "H.264", formatSize(sz), false, 1080, hdUrl, directVideoBytes = sz, thumbnailUrl = thumb, isMuxed = true))
+                }
+                if (sdUrl.startsWith("http") && sdUrl != hdUrl) {
+                    val sz = data.optLong("size", -1L)
+                    videos.add(MediaFormatOption("tt_sd", "720p (No WM)", "MP4", "H.264", formatSize(sz), false, 720, sdUrl, directVideoBytes = sz, thumbnailUrl = thumb, isMuxed = true))
+                }
+                if (videos.isEmpty()) return null
+
+                val audios = mutableListOf<MediaFormatOption>()
+                val baseAud = musicUrl.takeIf { it.startsWith("http") } ?: hdUrl
+                audios.add(MediaFormatOption("tt_mp3", "MP3 320k (Cover Art)", "MP3", "FFmpeg", formatEstOnly(320, dur), true, directUrl = baseAud, thumbnailUrl = thumb, audioBitrateKbps = 320))
+                audios.add(MediaFormatOption("tt_m4a", "Original Audio (Cover Art)", "M4A", "AAC", formatEstOnly(128, dur), true, directUrl = baseAud, thumbnailUrl = thumb))
+
+                DebugLog.log("Fetch", "TikTok Fast OK in ${System.currentTimeMillis() - t0}ms")
+                ExtractedMedia(title, author, thumb, dur, videos, audios)
+            }
+        } catch (_: Exception) { null }
     }
 
     private fun getOrFetchVisionOsVisitorData(http: OkHttpClient): String? {
@@ -190,10 +234,7 @@ object FastExtractor {
                 if (!res.isSuccessful) return null
                 val vd = JSONObject(res.body?.string().orEmpty())
                     .optJSONObject("responseContext")?.optString("visitorData")?.takeIf { it.isNotBlank() }
-                if (vd != null) {
-                    cachedVisitorData = vd
-                    visitorFetchedAtMs = now
-                }
+                if (vd != null) { cachedVisitorData = vd; visitorFetchedAtMs = now }
                 vd
             }
         } catch (_: Exception) { null }
@@ -201,23 +242,29 @@ object FastExtractor {
 
     private fun extractWithInnerTube(videoId: String): ExtractedMedia? {
         val http = DownloaderImpl.clientOrNull() ?: OkHttpClient()
-        for (clientName in listOf("VISIONOS", "IOS", "IOS_PRODUCER")) {
+        val authHeaders = DownloaderImpl.authHeadersOrEmpty()
+        val hasAuth = authHeaders.containsKey("Authorization")
+
+        // কুকি+SAPISIDHASH থাকলে TVHTML5 ও VISIONOS-এ LOGIN_REQUIRED আসে না!
+        val clientOrder = if (hasAuth) listOf("TVHTML5", "VISIONOS", "IOS") else listOf("VISIONOS", "IOS")
+
+        for (clientName in clientOrder) {
             val tStart = System.currentTimeMillis()
             try {
-                val visitorData = if (clientName == "VISIONOS") getOrFetchVisionOsVisitorData(http) else null
+                val visitorData = if (clientName == "VISIONOS" && !hasAuth) getOrFetchVisionOsVisitorData(http) else null
                 val clientVer = when (clientName) {
+                    "TVHTML5" -> "5.20260707"
                     "VISIONOS" -> "1.02"
-                    "IOS_PRODUCER" -> "0.147.945"
                     else -> "21.03.2"
                 }
                 val clientId = when (clientName) {
+                    "TVHTML5" -> "7"
                     "VISIONOS" -> "101"
-                    "IOS_PRODUCER" -> "92"
                     else -> "5"
                 }
                 val ua = when (clientName) {
+                    "TVHTML5" -> TV_UA
                     "VISIONOS" -> VISIONOS_UA
-                    "IOS_PRODUCER" -> IOS_PRODUCER_UA
                     else -> IOS_UA
                 }
 
@@ -229,19 +276,19 @@ object FastExtractor {
                         put("client", JSONObject().apply {
                             put("clientName", clientName)
                             put("clientVersion", clientVer)
-                            put("deviceMake", "Apple")
-                            when (clientName) {
-                                "VISIONOS" -> {
-                                    put("deviceModel", "RealityDevice17,1")
-                                    put("osName", "visionOS")
-                                    put("userAgent", VISIONOS_UA)
-                                }
-                                else -> {
-                                    put("deviceModel", "iPhone16,2")
-                                    put("osName", "iPhone")
-                                    put("osVersion", "18.3.2.22D82")
-                                    put("userAgent", ua)
-                                }
+                            if (clientName == "TVHTML5") {
+                                put("userAgent", TV_UA)
+                            } else if (clientName == "VISIONOS") {
+                                put("deviceMake", "Apple")
+                                put("deviceModel", "RealityDevice17,1")
+                                put("osName", "visionOS")
+                                put("userAgent", VISIONOS_UA)
+                            } else {
+                                put("deviceMake", "Apple")
+                                put("deviceModel", "iPhone16,2")
+                                put("osName", "iPhone")
+                                put("osVersion", "18.7.2.22H124")
+                                put("userAgent", IOS_UA)
                             }
                             if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
                             put("hl", "en")
@@ -250,7 +297,7 @@ object FastExtractor {
                     })
                 }.toString()
 
-                val req = Request.Builder()
+                val reqBuilder = Request.Builder()
                     .url("https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false")
                     .post(payload.toRequestBody("application/json".toMediaType()))
                     .header("User-Agent", ua)
@@ -258,9 +305,12 @@ object FastExtractor {
                     .header("X-YouTube-Client-Name", clientId)
                     .header("X-YouTube-Client-Version", clientVer)
                     .header("Origin", "https://www.youtube.com")
-                    .build()
 
-                http.newCall(req).execute().use { res ->
+                if (hasAuth && (clientName == "TVHTML5" || clientName == "VISIONOS")) {
+                    authHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+                }
+
+                http.newCall(reqBuilder.build()).execute().use { res ->
                     if (!res.isSuccessful) {
                         DebugLog.log("Fetch", "$clientName HTTP ${res.code}")
                         return@use
@@ -268,7 +318,7 @@ object FastExtractor {
                     val root = JSONObject(res.body?.string().orEmpty())
                     val status = root.optJSONObject("playabilityStatus")?.optString("status")
                     if (status != "OK") {
-                        DebugLog.log("Fetch", "$clientName status=$status")
+                        DebugLog.log("Fetch", "$clientName status=$status (auth=$hasAuth)")
                         return@use
                     }
 
@@ -320,9 +370,7 @@ object FastExtractor {
                             val codec = simplifyCodec(mime.substringAfter("codecs=\"", "").substringBefore(","))
                             val bytes = f.optString("contentLength").toLongOrNull() ?: -1L
                             val kbps = f.optInt("bitrate") / 1000
-                            videos.add(
-                                MediaFormatOption("it_mux_${f.optInt("itag")}", "${h}p$fpsText", ext, codec, formatSizeWithEst(bytes, estimateBytes(kbps, dur)), false, h, fUrl, directVideoBytes = bytes, thumbnailUrl = thumb, isMuxed = true)
-                            )
+                            videos.add(MediaFormatOption("it_mux_${f.optInt("itag")}", "${h}p$fpsText", ext, codec, formatSizeWithEst(bytes, estimateBytes(kbps, dur)), false, h, fUrl, directVideoBytes = bytes, thumbnailUrl = thumb, isMuxed = true))
                         }
                     }
 
@@ -353,24 +401,24 @@ object FastExtractor {
                     }
 
                     if (videos.isEmpty()) {
-                        DebugLog.log("Fetch", "$clientName no direct video url")
+                        DebugLog.log("Fetch", "$clientName cipher-only (no direct url)")
                         return@use
                     }
 
-                    val fallbackMuxedAudioUrl = bestM4a?.third?.first ?: bestAnyAudio?.third?.first ?: videos.firstOrNull()?.directUrl
+                    val fallbackAudioUrl = bestM4a?.third?.first ?: bestAnyAudio?.third?.first ?: videos.firstOrNull()?.directUrl
                     val fallbackAudioBytes = bestM4a?.third?.second ?: bestAnyAudio?.third?.second ?: -1L
                     val audios = mutableListOf<MediaFormatOption>()
-                    audios.add(MediaFormatOption("mp3_320", "MP3 320k (Cover Art)", "MP3", "FFmpeg", formatEstOnly(320, dur), true, directUrl = fallbackMuxedAudioUrl, directAudioBytes = fallbackAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 320))
+                    audios.add(MediaFormatOption("mp3_320", "MP3 320k (Cover Art)", "MP3", "FFmpeg", formatEstOnly(320, dur), true, directUrl = fallbackAudioUrl, directAudioBytes = fallbackAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 320))
                     if (bestM4a != null) {
                         audios.add(MediaFormatOption("it_m4a_${bestM4a.first}", "${bestM4a.first} kbps (Cover Art)", "M4A", "AAC", formatSizeWithEst(bestM4a.third.second, estimateBytes(bestM4a.first, dur)), true, directUrl = bestM4a.third.first, directAudioBytes = bestM4a.third.second, thumbnailUrl = thumb, audioBitrateKbps = bestM4a.first))
                     }
-                    audios.add(MediaFormatOption("mp3_192", "MP3 192k (Cover Art)", "MP3", "FFmpeg", formatEstOnly(192, dur), true, directUrl = fallbackMuxedAudioUrl, directAudioBytes = fallbackAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 192))
-                    audios.add(MediaFormatOption("mp3_128", "MP3 128k (Cover Art)", "MP3", "FFmpeg", formatEstOnly(128, dur), true, directUrl = fallbackMuxedAudioUrl, directAudioBytes = fallbackAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 128))
+                    audios.add(MediaFormatOption("mp3_192", "MP3 192k (Cover Art)", "MP3", "FFmpeg", formatEstOnly(192, dur), true, directUrl = fallbackAudioUrl, directAudioBytes = fallbackAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 192))
+                    audios.add(MediaFormatOption("mp3_128", "MP3 128k (Cover Art)", "MP3", "FFmpeg", formatEstOnly(128, dur), true, directUrl = fallbackAudioUrl, directAudioBytes = fallbackAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 128))
                     rawAudios.sortedByDescending { it.first }.filter { it.second != "M4A" }.forEach { (kbps, ext, data) ->
                         audios.add(MediaFormatOption("it_aud_${kbps}_$ext", "$kbps kbps", ext, data.third, formatSizeWithEst(data.second, estimateBytes(kbps, dur)), true, directUrl = data.first, directAudioBytes = data.second, thumbnailUrl = thumb, audioBitrateKbps = kbps))
                     }
-                    audios.add(MediaFormatOption("flac_hq", "Lossless (Cover Art)", "FLAC", "FFmpeg", formatEstOnly(850, dur), true, directUrl = fallbackMuxedAudioUrl, directAudioBytes = fallbackAudioBytes, thumbnailUrl = thumb))
-                    audios.add(MediaFormatOption("wav_hq", "PCM Studio", "WAV", "FFmpeg", formatEstOnly(1411, dur), true, directUrl = fallbackMuxedAudioUrl, directAudioBytes = fallbackAudioBytes, thumbnailUrl = thumb))
+                    audios.add(MediaFormatOption("flac_hq", "Lossless (Cover Art)", "FLAC", "FFmpeg", formatEstOnly(850, dur), true, directUrl = fallbackAudioUrl, directAudioBytes = fallbackAudioBytes, thumbnailUrl = thumb))
+                    audios.add(MediaFormatOption("wav_hq", "PCM Studio", "WAV", "FFmpeg", formatEstOnly(1411, dur), true, directUrl = fallbackAudioUrl, directAudioBytes = fallbackAudioBytes, thumbnailUrl = thumb))
 
                     val sortedVideos = videos.distinctBy { "${it.label}_${it.ext}_${it.codec}" }
                         .sortedWith(compareByDescending<MediaFormatOption> { it.maxHeight ?: 0 }.thenBy { it.ext }.thenBy { it.codec })
@@ -465,7 +513,6 @@ object FastExtractor {
         }
     }
 
-    /** yt-dlp থেকেই সব ভিডিও ও অডিওর directUrl সংরক্ষণ করবে, যাতে Download ও Pause/Resume হয় ০.২ সেকেন্ডে! */
     private fun extractWithYtDlp(context: Context, url: String, isYt: Boolean): ExtractedMedia {
         val t0 = System.currentTimeMillis()
         App.repairYtDlpIfCorrupt(context)
@@ -509,21 +556,7 @@ object FastExtractor {
                 val aSz = if (matchedAud != null) (if (matchedAud.fileSize > 0) matchedAud.fileSize else matchedAud.fileSizeApproximate) else 0L
                 val combinedExact = if (rawSz > 0 && aSz > 0) rawSz + aSz else rawSz
                 val estTotal = estimateBytes(f.tbr.toInt() + (matchedAud?.tbr?.toInt() ?: 0), dur)
-                MediaFormatOption(
-                    id = "yt_${f.formatId}_${f.height}",
-                    label = "${f.height}p$fps",
-                    ext = ext,
-                    codec = codec,
-                    sizeText = formatSizeWithEst(combinedExact, estTotal),
-                    isAudioOnly = false,
-                    maxHeight = f.height,
-                    directUrl = vUrl,
-                    directAudioUrl = matchedAud?.url,
-                    directVideoBytes = rawSz,
-                    directAudioBytes = aSz,
-                    thumbnailUrl = thumb,
-                    isMuxed = isMuxed
-                )
+                MediaFormatOption("yt_${f.formatId}_${f.height}", "${f.height}p$fps", ext, codec, formatSizeWithEst(combinedExact, estTotal), false, f.height, vUrl, matchedAud?.url, rawSz, aSz, thumb, isMuxed = isMuxed)
             }
             .distinctBy { "${it.label}_${it.ext}_${it.codec}" }
             .sortedByDescending { it.maxHeight ?: 0 }
