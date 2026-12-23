@@ -12,7 +12,8 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         SettingsStore.init(this)
-        NewPipe.init(DownloaderImpl.init())
+        DownloadEngine.loadHistory(this)
+        NewPipe.init(DownloaderImpl.init(this))
 
         CoroutineScope(Dispatchers.IO).launch {
             try {
