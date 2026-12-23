@@ -25,58 +25,70 @@ class YtLoginActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme {
+            SnapFetchTheme {
                 YtLoginScreen(
-                    onSaveClick = {
-                        saveCookies()
+                    onLogoutClick = {
+                        CookieManager.getInstance().removeAllCookies(null)
+                        CookieManager.getInstance().flush()
+                        File(filesDir, "yt_cookies.txt").delete()
+                        Toast.makeText(this, "Logged out & cookies cleared", Toast.LENGTH_SHORT).show()
                         finish()
+                    },
+                    onSaveClick = {
+                        if (saveCookies()) finish()
                     }
                 )
             }
         }
     }
 
-    private fun saveCookies() {
+    private fun saveCookies(): Boolean {
         val cm = CookieManager.getInstance()
         cm.flush()
-        val raw = cm.getCookie("https://www.youtube.com").orEmpty()
-        if (raw.isBlank()) {
-            Toast.makeText(this, "No cookies found yet", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val expiry = (System.currentTimeMillis() / 1000L) + 31536000L
-        val sb = StringBuilder("# Netscape HTTP Cookie File\n")
-        raw.split(";").forEach { part ->
-            val kv = part.trim().split("=", limit = 2)
-            if (kv.size == 2 && kv[0].isNotBlank()) {
-                sb.append(".youtube.com\tTRUE\t/\tTRUE\t$expiry\t${kv[0].trim()}\t${kv[1].trim()}\n")
+        val merged = linkedMapOf<String, String>()
+        listOf("https://www.youtube.com", "https://m.youtube.com", "https://youtube.com").forEach { domain ->
+            cm.getCookie(domain).orEmpty().split(";").forEach { part ->
+                val kv = part.trim().split("=", limit = 2)
+                if (kv.size == 2 && kv[0].isNotBlank()) {
+                    merged[kv[0].trim()] = kv[1].trim()
+                }
             }
         }
+
+        if (merged.isEmpty() || (!merged.containsKey("SAPISID") && !merged.containsKey("__Secure-3PAPISID") && !merged.containsKey("LOGIN_INFO"))) {
+            Toast.makeText(this, "Age YouTube-e sign in complete korun, tarpor Save din!", Toast.LENGTH_LONG).show()
+            return false
+        }
+
+        val expiry = (System.currentTimeMillis() / 1000L) + 31536000L
+        val sb = StringBuilder("# Netscape HTTP Cookie File\n")
+        merged.forEach { (k, v) ->
+            sb.append(".youtube.com\tTRUE\t/\tTRUE\t$expiry\t$k\t$v\n")
+        }
         File(filesDir, "yt_cookies.txt").writeText(sb.toString())
-        Toast.makeText(this, "YouTube Cookies Saved!", Toast.LENGTH_SHORT).show()
+        DebugLog.log("Auth", "Saved ${merged.size} YT cookies (SAPISID=${merged.containsKey("SAPISID")})")
+        Toast.makeText(this, "YouTube Login Saved ✓", Toast.LENGTH_SHORT).show()
+        return true
     }
 }
 
 @SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun YtLoginScreen(onSaveClick: () -> Unit) {
+fun YtLoginScreen(onLogoutClick: () -> Unit, onSaveClick: () -> Unit) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Login YouTube (Bypass Bot)") },
+                title = { Text("YouTube Login") },
                 actions = {
-                    TextButton(onClick = onSaveClick) {
-                        Text("Save & Done")
-                    }
+                    TextButton(onClick = onLogoutClick) { Text("Clear") }
+                    TextButton(onClick = onSaveClick) { Text("Save & Done") }
                 }
             )
         }
     ) { pad ->
         AndroidView(
-            modifier = Modifier
-                .padding(pad)
-                .fillMaxSize(),
+            modifier = Modifier.padding(pad).fillMaxSize(),
             factory = { ctx ->
                 WebView(ctx).apply {
                     settings.javaScriptEnabled = true
