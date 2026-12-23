@@ -27,6 +27,14 @@ object StorageHelper {
             .apply()
     }
 
+    fun resetFolderUris(context: Context) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_VIDEO_URI)
+            .remove(KEY_AUDIO_URI)
+            .apply()
+    }
+
     fun getFolderUri(context: Context, isAudio: Boolean): Uri? {
         val str = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
             .getString(if (isAudio) KEY_AUDIO_URI else KEY_VIDEO_URI, null)
@@ -44,24 +52,36 @@ object StorageHelper {
         "m4a" -> "audio/mp4"
         "opus", "ogg" -> "audio/ogg"
         "flac" -> "audio/flac"
+        "wav" -> "audio/wav"
         "webm" -> if (isAudio) "audio/webm" else "video/webm"
         "mkv" -> "video/x-matroska"
         else -> if (isAudio) "audio/*" else "video/mp4"
     }
 
-    fun moveTempToTarget(context: Context, tempFile: File, isAudio: Boolean): Uri? {
+    fun sanitizeSubdir(raw: String?): String? {
+        val clean = raw.orEmpty().replace(Regex("[\\\\/:*?\"<>|]"), "").trim().take(40)
+        return clean.ifBlank { null }
+    }
+
+    fun moveTempToTarget(context: Context, tempFile: File, isAudio: Boolean, subDirName: String? = null): Uri? {
         val mime = getMime(tempFile.extension, isAudio)
+        val safeSub = if (SettingsStore.saveToSubdir.value) sanitizeSubdir(subDirName) else null
         val customUri = getFolderUri(context, isAudio)
         return try {
             if (customUri != null) {
-                val tree = DocumentFile.fromTreeUri(context, customUri) ?: return null
-                val target = tree.createFile(mime, tempFile.nameWithoutExtension) ?: return null
+                var targetDir = DocumentFile.fromTreeUri(context, customUri) ?: return null
+                if (safeSub != null) {
+                    targetDir = targetDir.findFile(safeSub)?.takeIf { it.isDirectory }
+                        ?: targetDir.createDirectory(safeSub)
+                        ?: targetDir
+                }
+                val target = targetDir.createFile(mime, tempFile.nameWithoutExtension) ?: return null
                 context.contentResolver.openOutputStream(target.uri)?.use { out ->
                     tempFile.inputStream().use { inp -> inp.copyTo(out) }
                 }
                 target.uri
             } else {
-                saveToMediaStore(context, tempFile, mime, isAudio)
+                saveToMediaStore(context, tempFile, mime, isAudio, safeSub)
             }
         } catch (e: Exception) {
             e.printStackTrace()
@@ -69,18 +89,26 @@ object StorageHelper {
         }
     }
 
-    private fun saveToMediaStore(context: Context, file: File, mime: String, isAudio: Boolean): Uri? {
+    private fun saveToMediaStore(
+        context: Context,
+        file: File,
+        mime: String,
+        isAudio: Boolean,
+        subDirName: String?
+    ): Uri? {
+        val baseDir = if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
+        val relPath = if (subDirName != null) "$baseDir/SnapFetch/$subDirName" else "$baseDir/SnapFetch"
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val collection = if (isAudio) {
                 MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             } else {
                 MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             }
-            val subDir = if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "$subDir/SnapFetch")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val resolver = context.contentResolver
@@ -93,10 +121,8 @@ object StorageHelper {
             resolver.update(itemUri, values, null, null)
             return itemUri
         } else {
-            val dir = Environment.getExternalStoragePublicDirectory(
-                if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
-            )
-            val targetDir = File(dir, "SnapFetch").apply { mkdirs() }
+            val dir = Environment.getExternalStoragePublicDirectory(baseDir)
+            val targetDir = File(dir, if (subDirName != null) "SnapFetch/$subDirName" else "SnapFetch").apply { mkdirs() }
             val dest = File(targetDir, file.name)
             file.copyTo(dest, overwrite = true)
             return Uri.fromFile(dest)
