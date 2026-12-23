@@ -39,6 +39,8 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
     val incognito by SettingsStore.incognitoMode.collectAsState()
     val sponsorBlock by SettingsStore.sponsorBlock.collectAsState()
     val embedSubs by SettingsStore.embedSubtitles.collectAsState()
+    val autoUpdateYtDlp by SettingsStore.autoUpdateYtDlp.collectAsState()
+    val preferYtDlp by SettingsStore.preferYtDlpEngine.collectAsState()
 
     var videoTplInput by remember(videoTpl) { mutableStateOf(videoTpl) }
     var audioTplInput by remember(audioTpl) { mutableStateOf(audioTpl) }
@@ -46,6 +48,12 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
     var audioFolder by remember { mutableStateOf(StorageHelper.getFolderDisplayName(context, true)) }
     var cacheSize by remember { mutableStateOf(StorageHelper.getCacheSizeMb(context)) }
     var updatingYtDlp by remember { mutableStateOf(false) }
+    var ytDlpVer by remember {
+        mutableStateOf(runCatching { YoutubeDL.getInstance().version(context) }.getOrNull() ?: "Built-in")
+    }
+    var checkingAppUpdate by remember { mutableStateOf(false) }
+    var pendingAppRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
+    var appDownloadPct by remember { mutableIntStateOf(-1) }
 
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
@@ -69,6 +77,11 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
                 .padding(bottom = 32.dp)
         ) {
             Text("Settings", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text(
+                "SnapFetch v${AppUpdater.currentVersion(context)}  •  yt-dlp: $ytDlpVer",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             Spacer(Modifier.height(14.dp))
 
             Text("App Theme", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
@@ -175,7 +188,15 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
             SettingSwitchRow("SponsorBlock (Skip Sponsors)", sponsorBlock) { SettingsStore.setSponsorBlock(context, it) }
             SettingSwitchRow("Embed Subtitles (EN / BN)", embedSubs) { SettingsStore.setEmbedSubtitles(context, it) }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(10.dp))
+
+            Text("Engine & Updates", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            SettingSwitchRow("Auto-update yt-dlp (Every 3 days)", autoUpdateYtDlp) { SettingsStore.setAutoUpdateYtDlp(context, it) }
+            SettingSwitchRow("Always Use yt-dlp Engine (Backup)", preferYtDlp) { SettingsStore.setPreferYtDlpEngine(context, it) }
+
+            Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 FilledTonalButton(
                     onClick = {
@@ -184,7 +205,9 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
                         scope.launch(Dispatchers.IO) {
                             val msg = try {
                                 val st = YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.NIGHTLY)
-                                "yt-dlp: $st"
+                                SettingsStore.markYtDlpUpdated(context)
+                                ytDlpVer = runCatching { YoutubeDL.getInstance().version(context) }.getOrNull() ?: ytDlpVer
+                                "yt-dlp: $st ($ytDlpVer)"
                             } catch (e: Exception) {
                                 "Update failed: ${e.message?.take(40)}"
                             }
@@ -201,6 +224,29 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
                 }
                 OutlinedButton(
                     onClick = {
+                        if (checkingAppUpdate) return@OutlinedButton
+                        checkingAppUpdate = true
+                        scope.launch {
+                            val release = AppUpdater.checkLatestRelease(context)
+                            checkingAppUpdate = false
+                            if (release != null) {
+                                pendingAppRelease = release
+                            } else {
+                                Toast.makeText(context, "App is up to date ✓", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(if (checkingAppUpdate) "Checking..." else "App Update")
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = {
                         StorageHelper.clearUnusedCache(context, DownloadEngine.getActiveTempIds())
                         cacheSize = StorageHelper.getCacheSizeMb(context)
                         Toast.makeText(context, "Temp cache cleared!", Toast.LENGTH_SHORT).show()
@@ -210,17 +256,53 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
                 ) {
                     Text("Clear Temp ($cacheSize)")
                 }
-            }
-
-            Spacer(Modifier.height(8.dp))
-            OutlinedButton(
-                onClick = { context.startActivity(Intent(context, YtLoginActivity::class.java)) },
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Text("YT Login (Bypass Bot Error)")
+                OutlinedButton(
+                    onClick = { context.startActivity(Intent(context, YtLoginActivity::class.java)) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("YT Login (Bot Fix)")
+                }
             }
         }
+    }
+
+    pendingAppRelease?.let { rel ->
+        AlertDialog(
+            onDismissRequest = { if (appDownloadPct < 0) pendingAppRelease = null },
+            title = { Text("Update Available: v${rel.versionName}") },
+            text = {
+                Column {
+                    Text(rel.releaseNotes.ifBlank { "New fixes and extractor updates available." })
+                    if (appDownloadPct >= 0) {
+                        Spacer(Modifier.height(10.dp))
+                        LinearProgressIndicator(progress = { appDownloadPct / 100f }, modifier = Modifier.fillMaxWidth())
+                        Text("Downloading APK: $appDownloadPct%")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = appDownloadPct < 0,
+                    onClick = {
+                        appDownloadPct = 0
+                        scope.launch {
+                            val ok = AppUpdater.downloadAndInstallApk(context, rel.downloadUrl) { pct ->
+                                appDownloadPct = pct
+                            }
+                            appDownloadPct = -1
+                            pendingAppRelease = null
+                            if (!ok) Toast.makeText(context, "Update download failed", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                ) { Text("Update Now") }
+            },
+            dismissButton = {
+                if (appDownloadPct < 0) {
+                    TextButton(onClick = { pendingAppRelease = null }) { Text("Later") }
+                }
+            }
+        )
     }
 }
 
