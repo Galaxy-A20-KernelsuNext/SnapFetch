@@ -26,7 +26,7 @@ class DownloaderImpl private constructor(private val appContext: Context) : Down
             DnsOverHttps.Builder()
                 .client(bootstrap)
                 .url("https://1.1.1.1/dns-query".toHttpUrl())
-                .bootstrapDnsAddresses(
+                .bootstrapDnsHosts(
                     InetAddress.getByName("1.1.1.1"),
                     InetAddress.getByName("1.0.0.1")
                 )
