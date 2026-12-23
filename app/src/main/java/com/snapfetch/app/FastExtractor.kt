@@ -173,7 +173,8 @@ object FastExtractor {
             val h = vs.resolution?.filter { it.isDigit() }?.toIntOrNull()
             val fpsText = if (vs.fps > 30) "${vs.fps}" else ""
             val vBytes = vs.itagItem?.contentLength ?: -1L
-            val estVBytes = if (vBytes > 0) vBytes else estimateBytes(vs.bitrate / 1000, dur)
+            val kbps = (vs.bitrate / 1000).takeIf { it > 0 } ?: ((vs.itagItem?.bitrate ?: 0) / 1000)
+            val estVBytes = if (vBytes > 0) vBytes else estimateBytes(kbps, dur)
             videos.add(
                 MediaFormatOption(
                     id = "mux_${vs.itag}",
@@ -200,8 +201,11 @@ object FastExtractor {
             val vBytes = vs.itagItem?.contentLength ?: -1L
             val aBytes = matchedAudio?.itagItem?.contentLength ?: -1L
             val exactTotal = if (vBytes > 0 && aBytes > 0) vBytes + aBytes else -1L
-            val estV = if (vBytes > 0) vBytes else estimateBytes(vs.bitrate / 1000, dur)
-            val estA = if (aBytes > 0) aBytes else estimateBytes(matchedAudio?.averageBitrate ?: 128, dur)
+
+            val vKbps = (vs.bitrate / 1000).takeIf { it > 0 } ?: ((vs.itagItem?.bitrate ?: 0) / 1000)
+            val aKbps = matchedAudio?.averageBitrate?.takeIf { it > 0 } ?: 128
+            val estV = if (vBytes > 0) vBytes else estimateBytes(vKbps, dur)
+            val estA = if (aBytes > 0) aBytes else estimateBytes(aKbps, dur)
             val estTotal = if (estV > 0 && estA > 0) estV + estA else -1L
             val sizeStr = formatSizeWithEst(exactTotal, estTotal)
 
@@ -241,19 +245,19 @@ object FastExtractor {
             }
         }
 
-        // সব অডিওতে আসল অথবা আনুমানিক MB সাইজ হিসাব করে দেখানো হবে
         val audios = mutableListOf<MediaFormatOption>()
         val baseAudio = bestM4aAudio ?: bestOpusAudio
         val baseAudioBytes = baseAudio?.itagItem?.contentLength ?: -1L
 
         audios.add(MediaFormatOption("mp3_320", "MP3 320k (Cover Art)", "MP3", "FFmpeg", formatEstOnly(320, dur), true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 320))
         if (bestM4aAudio != null) {
+            val m4aKbps = bestM4aAudio.averageBitrate.takeIf { it > 0 } ?: ((bestM4aAudio.itagItem?.bitrate ?: 128000) / 1000)
             val m4aBytes = bestM4aAudio.itagItem?.contentLength ?: -1L
-            val estM4a = estimateBytes(bestM4aAudio.averageBitrate, dur)
+            val estM4a = estimateBytes(m4aKbps, dur)
             audios.add(
                 MediaFormatOption(
                     id = "aud_${bestM4aAudio.itag}",
-                    label = "${bestM4aAudio.averageBitrate} kbps (Cover Art)",
+                    label = "$m4aKbps kbps (Cover Art)",
                     ext = "M4A",
                     codec = "AAC",
                     sizeText = formatSizeWithEst(m4aBytes, estM4a),
@@ -261,7 +265,7 @@ object FastExtractor {
                     directUrl = bestM4aAudio.content,
                     directAudioBytes = m4aBytes,
                     thumbnailUrl = thumb,
-                    audioBitrateKbps = bestM4aAudio.averageBitrate
+                    audioBitrateKbps = m4aKbps
                 )
             )
         }
@@ -269,15 +273,16 @@ object FastExtractor {
         audios.add(MediaFormatOption("mp3_128", "MP3 128k (Cover Art)", "MP3", "FFmpeg", formatEstOnly(128, dur), true, directUrl = baseAudio?.content, directAudioBytes = baseAudioBytes, thumbnailUrl = thumb, audioBitrateKbps = 128))
 
         info.audioStreams.sortedByDescending { it.averageBitrate }.forEach { aus ->
+            val aKbps = aus.averageBitrate.takeIf { it > 0 } ?: ((aus.itagItem?.bitrate ?: 128000) / 1000)
             val aBytes = aus.itagItem?.contentLength ?: -1L
-            val estA = estimateBytes(aus.averageBitrate, dur)
+            val estA = estimateBytes(aKbps, dur)
             val rawSuffix = aus.format?.suffix?.lowercase() ?: "m4a"
             val cleanExt = if (rawSuffix == "webm") "OPUS" else rawSuffix.uppercase()
             if (cleanExt != "M4A") {
                 audios.add(
                     MediaFormatOption(
                         id = "aud_${aus.itag}",
-                        label = "${aus.averageBitrate} kbps",
+                        label = "$aKbps kbps",
                         ext = cleanExt,
                         codec = simplifyCodec(aus.codec),
                         sizeText = formatSizeWithEst(aBytes, estA),
@@ -285,7 +290,7 @@ object FastExtractor {
                         directUrl = aus.content,
                         directAudioBytes = aBytes,
                         thumbnailUrl = thumb,
-                        audioBitrateKbps = aus.averageBitrate
+                        audioBitrateKbps = aKbps
                     )
                 )
             }
