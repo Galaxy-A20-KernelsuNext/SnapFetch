@@ -309,7 +309,7 @@ object DownloadEngine {
         val client = DownloaderImpl.clientOrNull() ?: return@coroutineScope null
 
         val coverFuture = async(Dispatchers.IO) {
-            downloadCoverAsJpeg(client, opt.thumbnailUrl, File(tempDir, "cover.jpg"))
+            downloadCoverAsJpeg(client, opt.thumbnailUrl, task.url, File(tempDir, "cover.jpg"))
         }
 
         val baseName = buildFormattedFilename(task.title, task.uploader, opt.isAudioOnly)
@@ -323,25 +323,16 @@ object DownloadEngine {
             if (!ok) return@coroutineScope null
 
             val coverJpg = coverFuture.await()
-            updateTask(taskId) { it.copy(status = "Converting & adding cover...", progress = 0.92f) }
+            updateTask(taskId) { it.copy(status = "Converting & embedding cover...", progress = 0.92f) }
             val trimArgs = buildFfmpegTrimArgs(task.trimRange)
 
             val ffmpegOk = when (outExt) {
-                "mp3" -> runAudioFfmpeg(
-                    context, rawAudio, coverJpg, finalFile, task, trimArgs,
-                    listOf("-c:a", "libmp3lame", "-b:a", "${opt.audioBitrateKbps}k", "-id3v2_version", "3")
-                )
-                "flac" -> runAudioFfmpeg(
-                    context, rawAudio, coverJpg, finalFile, task, trimArgs,
-                    listOf("-c:a", "flac")
-                )
+                "mp3" -> runMp3WithCover(context, rawAudio, coverJpg, finalFile, task, trimArgs, opt.audioBitrateKbps)
+                "m4a" -> runM4aWithCover(context, rawAudio, coverJpg, finalFile, task, trimArgs)
+                "flac" -> runFlacWithCover(context, rawAudio, coverJpg, finalFile, task, trimArgs)
                 "wav" -> runLocalFfmpeg(
                     context,
                     listOf("-y") + trimArgs + listOf("-i", rawAudio.absolutePath, "-c:a", "pcm_s16le", finalFile.absolutePath)
-                )
-                "m4a" -> runAudioFfmpeg(
-                    context, rawAudio, coverJpg, finalFile, task, trimArgs,
-                    listOf("-c:a", "copy", "-movflags", "+faststart")
                 )
                 else -> {
                     val meta = listOf("-metadata", "title=${task.title}", "-metadata", "artist=${task.uploader.ifBlank { "Unknown" }}")
@@ -537,23 +528,36 @@ object DownloadEngine {
         return null
     }
 
-    private fun downloadCoverAsJpeg(client: okhttp3.OkHttpClient, thumbUrl: String, destJpg: File): File? {
-        if (thumbUrl.isBlank()) return null
-        return try {
-            val req = okhttp3.Request.Builder().url(thumbUrl).build()
-            client.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) return null
-                val bytes = res.body?.bytes() ?: return null
-                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-                FileOutputStream(destJpg).use { out ->
-                    bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
-                }
-                bmp.recycle()
-            }
-            if (destJpg.exists() && destJpg.length() > 500L) destJpg else null
-        } catch (_: Exception) {
-            null
+    /** থাম্বনেইল ডাউনলোড ও স্কয়ার JPEG কনভার্ট (সব মিউজিক প্লেয়ারে ১০০% শো করবে) */
+    private fun downloadCoverAsJpeg(client: okhttp3.OkHttpClient, thumbUrl: String, videoUrl: String, destJpg: File): File? {
+        val candidates = mutableListOf<String>()
+        if (thumbUrl.isNotBlank()) candidates.add(thumbUrl)
+        Regex("(?:v=|youtu\\.be/|shorts/)([A-Za-z0-9_-]{11})").find(videoUrl)?.groupValues?.get(1)?.let { id ->
+            candidates.add("https://i.ytimg.com/vi/$id/hqdefault.jpg")
         }
+
+        for (u in candidates) {
+            try {
+                val req = okhttp3.Request.Builder().url(u).build()
+                client.newCall(req).execute().use { res ->
+                    if (!res.isSuccessful) return@use
+                    val bytes = res.body?.bytes() ?: return@use
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@use
+                    // স্কয়ার ক্রপ (1:1 Album Art স্ট্যান্ডার্ড)
+                    val side = minOf(bmp.width, bmp.height)
+                    val x = (bmp.width - side) / 2
+                    val y = (bmp.height - side) / 2
+                    val cropped = Bitmap.createBitmap(bmp, x, y, side, side)
+                    FileOutputStream(destJpg).use { out ->
+                        cropped.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                    }
+                    if (cropped !== bmp) cropped.recycle()
+                    bmp.recycle()
+                    if (destJpg.exists() && destJpg.length() > 500L) return destJpg
+                }
+            } catch (_: Exception) {}
+        }
+        return null
     }
 
     private fun buildFfmpegTrimArgs(trimRange: String?): List<String> {
@@ -562,23 +566,93 @@ object DownloadEngine {
         return listOf("-ss", parts[0], "-to", parts[1])
     }
 
-    private fun runAudioFfmpeg(
+    private fun runMp3WithCover(
         context: Context,
         rawAudio: File,
         coverJpg: File?,
         outFile: File,
         task: DownloadTaskItem,
         trimArgs: List<String>,
-        codecArgs: List<String>
+        bitrateKbps: Int
     ): Boolean {
-        val metaArgs = listOf("-metadata", "title=${task.title}", "-metadata", "artist=${task.uploader.ifBlank { "Unknown" }}")
+        val meta = listOf("-metadata", "title=${task.title}", "-metadata", "artist=${task.uploader.ifBlank { "Unknown" }}")
         if (coverJpg != null) {
-            val withCover = listOf("-y") + trimArgs +
-                listOf("-i", rawAudio.absolutePath, "-i", coverJpg.absolutePath, "-map", "0:a:0", "-map", "1:v:0") +
-                codecArgs + listOf("-c:v", "mjpeg", "-disposition:v:0", "attached_pic") + metaArgs + listOf(outFile.absolutePath)
+            val withCover = listOf("-y") + trimArgs + listOf(
+                "-i", rawAudio.absolutePath,
+                "-i", coverJpg.absolutePath,
+                "-map", "0:a:0", "-map", "1:0",
+                "-c:a", "libmp3lame", "-b:a", "${bitrateKbps}k",
+                "-c:v", "copy",
+                "-id3v2_version", "3",
+                "-metadata:s:v", "title=Album cover",
+                "-metadata:s:v", "comment=Cover (front)"
+            ) + meta + listOf(outFile.absolutePath)
             if (runLocalFfmpeg(context, withCover) && outFile.exists() && outFile.length() > 2048L) return true
         }
-        val noCover = listOf("-y") + trimArgs + listOf("-i", rawAudio.absolutePath, "-vn") + codecArgs + metaArgs + listOf(outFile.absolutePath)
+        val noCover = listOf("-y") + trimArgs + listOf(
+            "-i", rawAudio.absolutePath, "-vn",
+            "-c:a", "libmp3lame", "-b:a", "${bitrateKbps}k", "-id3v2_version", "3"
+        ) + meta + listOf(outFile.absolutePath)
+        return runLocalFfmpeg(context, noCover)
+    }
+
+    private fun runM4aWithCover(
+        context: Context,
+        rawAudio: File,
+        coverJpg: File?,
+        outFile: File,
+        task: DownloadTaskItem,
+        trimArgs: List<String>
+    ): Boolean {
+        val meta = listOf("-metadata", "title=${task.title}", "-metadata", "artist=${task.uploader.ifBlank { "Unknown" }}")
+        if (coverJpg != null) {
+            val copyWithCover = listOf("-y") + trimArgs + listOf(
+                "-i", rawAudio.absolutePath,
+                "-i", coverJpg.absolutePath,
+                "-map", "0:a:0", "-map", "1:0",
+                "-c:a", "copy",
+                "-c:v", "copy",
+                "-disposition:v:0", "attached_pic",
+                "-movflags", "+faststart"
+            ) + meta + listOf(outFile.absolutePath)
+            if (runLocalFfmpeg(context, copyWithCover) && outFile.exists() && outFile.length() > 2048L) return true
+
+            val aacWithCover = listOf("-y") + trimArgs + listOf(
+                "-i", rawAudio.absolutePath,
+                "-i", coverJpg.absolutePath,
+                "-map", "0:a:0", "-map", "1:0",
+                "-c:a", "aac", "-b:a", "192k",
+                "-c:v", "copy",
+                "-disposition:v:0", "attached_pic",
+                "-movflags", "+faststart"
+            ) + meta + listOf(outFile.absolutePath)
+            if (runLocalFfmpeg(context, aacWithCover) && outFile.exists() && outFile.length() > 2048L) return true
+        }
+        val noCover = listOf("-y") + trimArgs + listOf("-i", rawAudio.absolutePath, "-vn", "-c:a", "copy") + meta + listOf(outFile.absolutePath)
+        return runLocalFfmpeg(context, noCover)
+    }
+
+    private fun runFlacWithCover(
+        context: Context,
+        rawAudio: File,
+        coverJpg: File?,
+        outFile: File,
+        task: DownloadTaskItem,
+        trimArgs: List<String>
+    ): Boolean {
+        val meta = listOf("-metadata", "title=${task.title}", "-metadata", "artist=${task.uploader.ifBlank { "Unknown" }}")
+        if (coverJpg != null) {
+            val withCover = listOf("-y") + trimArgs + listOf(
+                "-i", rawAudio.absolutePath,
+                "-i", coverJpg.absolutePath,
+                "-map", "0:a:0", "-map", "1:0",
+                "-c:a", "flac",
+                "-c:v", "copy",
+                "-disposition:v:0", "attached_pic"
+            ) + meta + listOf(outFile.absolutePath)
+            if (runLocalFfmpeg(context, withCover) && outFile.exists() && outFile.length() > 2048L) return true
+        }
+        val noCover = listOf("-y") + trimArgs + listOf("-i", rawAudio.absolutePath, "-vn", "-c:a", "flac") + meta + listOf(outFile.absolutePath)
         return runLocalFfmpeg(context, noCover)
     }
 
@@ -613,12 +687,12 @@ object DownloadEngine {
                 ) + metaArgs + listOf(outFile.absolutePath)
             } else {
                 val coverIdx = if (audioFile != null) "2" else "1"
-                val maps = if (audioFile != null) listOf("-map", "0:v:0", "-map", "1:a:0", "-map", "$coverIdx:v:0")
-                else listOf("-map", "0:v:0", "-map", "0:a?", "-map", "$coverIdx:v:0")
+                val maps = if (audioFile != null) listOf("-map", "0:v:0", "-map", "1:a:0", "-map", "$coverIdx:0")
+                else listOf("-map", "0:v:0", "-map", "0:a?", "-map", "$coverIdx:0")
                 inputArgs + listOf("-i", coverJpg.absolutePath) + maps + listOf(
                     "-c:v:0", "copy",
                     "-c:a", "copy",
-                    "-c:v:1", "mjpeg",
+                    "-c:v:1", "copy",
                     "-disposition:v:1", "attached_pic",
                     "-movflags", "+faststart"
                 ) + metaArgs + listOf(outFile.absolutePath)
@@ -787,22 +861,23 @@ object DownloadEngine {
 
                     addOption("--embed-metadata")
                     addOption("--parse-metadata", "%(uploader,channel,creator|Unknown)s:%(meta_artist)s")
-                    if (!opt.ext.equals("WEBM", true) && !opt.ext.equals("OPUS", true) && !opt.ext.equals("WAV", true)) {
+                    if (!opt.ext.equals("WEBM", true) && !opt.ext.equals("WAV", true)) {
                         addOption("--embed-thumbnail")
+                        addOption("--convert-thumbnails", "jpg")
                     }
 
                     addOption("-o", "${tempDir.absolutePath}/$rawTpl.%(ext)s")
                     addOption("-f", formatSelector)
 
                     if (opt.isAudioOnly) {
-                        if (opt.ext == "MP3" || opt.ext == "FLAC" || opt.ext == "WAV") {
+                        if (opt.ext == "MP3" || opt.ext == "FLAC" || opt.ext == "WAV" || opt.ext == "M4A") {
                             addOption("-x")
                             addOption("--audio-format", opt.ext.lowercase())
                             if (opt.ext == "MP3") addOption("--audio-quality", "${opt.audioBitrateKbps}K")
                             else addOption("--audio-quality", "0")
                         } else if (opt.ext == "OPUS" || opt.ext == "OGG") {
                             addOption("-x")
-                            addOption("--audio-format", "vorbis")
+                            addOption("--audio-format", "opus")
                         }
                     } else if (strategy != "FORMAT_18_NUCLEAR") {
                         val mergeExt = when {
