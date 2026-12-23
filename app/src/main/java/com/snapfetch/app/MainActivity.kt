@@ -55,9 +55,18 @@ fun HomeScreen() {
     var loadingPlaylist by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var selectedDlTab by remember { mutableIntStateOf(0) }
+    var startupRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
+    var updateDownloadPct by remember { mutableIntStateOf(-1) }
 
     val incognito by SettingsStore.incognitoMode.collectAsState()
     val tasks by DownloadEngine.tasks.collectAsState()
+
+    LaunchedEffect(Unit) {
+        if (SettingsStore.shouldAutoCheckAppUpdate(context)) {
+            SettingsStore.markAppUpdateChecked(context)
+            startupRelease = AppUpdater.checkLatestRelease(context)
+        }
+    }
 
     LaunchedEffect(windowInfo.isWindowFocused) {
         if (windowInfo.isWindowFocused) {
@@ -204,7 +213,15 @@ fun HomeScreen() {
                 Tab(selected = selectedDlTab == 2, onClick = { selectedDlTab = 2 }, text = { Text("Done (${doneTasks.size})") })
             }
 
-            Spacer(Modifier.height(10.dp))
+            if (selectedDlTab == 2 && doneTasks.isNotEmpty()) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { DownloadEngine.clearDoneTasks(context) }) {
+                        Text("Clear History")
+                    }
+                }
+            } else {
+                Spacer(Modifier.height(10.dp))
+            }
 
             val displayList = when (selectedDlTab) {
                 0 -> runningTasks
@@ -236,6 +253,44 @@ fun HomeScreen() {
                 }
             }
         }
+    }
+
+    startupRelease?.let { rel ->
+        AlertDialog(
+            onDismissRequest = { if (updateDownloadPct < 0) startupRelease = null },
+            title = { Text("New SnapFetch v${rel.versionName}") },
+            text = {
+                Column {
+                    Text(rel.releaseNotes.ifBlank { "A new version with extractor & engine updates is available." })
+                    if (updateDownloadPct >= 0) {
+                        Spacer(Modifier.height(10.dp))
+                        LinearProgressIndicator(progress = { updateDownloadPct / 100f }, modifier = Modifier.fillMaxWidth())
+                        Text("Downloading APK: $updateDownloadPct%")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = updateDownloadPct < 0,
+                    onClick = {
+                        updateDownloadPct = 0
+                        scope.launch {
+                            val ok = AppUpdater.downloadAndInstallApk(context, rel.downloadUrl) { pct ->
+                                updateDownloadPct = pct
+                            }
+                            updateDownloadPct = -1
+                            startupRelease = null
+                            if (!ok) Toast.makeText(context, "Update download failed", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                ) { Text("Update Now") }
+            },
+            dismissButton = {
+                if (updateDownloadPct < 0) {
+                    TextButton(onClick = { startupRelease = null }) { Text("Later") }
+                }
+            }
+        )
     }
 
     duplicatePendingUrl?.let { dupUrl ->
