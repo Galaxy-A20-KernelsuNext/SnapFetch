@@ -29,7 +29,7 @@ data class MediaFormatOption(
         if (isAudioOnly) {
             return when (ext.uppercase()) {
                 "M4A" -> "bestaudio[ext=m4a]/bestaudio/best"
-                "OPUS" -> "bestaudio[ext=webm]/bestaudio/best"
+                "OPUS", "OGG" -> "bestaudio[ext=webm]/bestaudio/best"
                 else -> "bestaudio/best"
             }
         }
@@ -141,7 +141,8 @@ object FastExtractor {
         val key = SettingsStore.canonicalUrlKey(url)
         synchronized(memoryCache) { memoryCache[key] }?.let { return@withContext it }
 
-        val result = if (isYouTube(url)) {
+        val useNewPipe = isYouTube(url) && !SettingsStore.preferYtDlpEngine.value
+        val result = if (useNewPipe) {
             try {
                 extractWithNewPipe(url)
             } catch (_: Exception) {
@@ -237,11 +238,13 @@ object FastExtractor {
         val audios = mutableListOf<MediaFormatOption>()
         info.audioStreams.sortedByDescending { it.averageBitrate }.forEach { aus ->
             val aBytes = aus.itagItem?.contentLength ?: -1L
+            val rawSuffix = aus.format?.suffix?.lowercase() ?: "m4a"
+            val cleanExt = if (rawSuffix == "webm") "OPUS" else rawSuffix.uppercase()
             audios.add(
                 MediaFormatOption(
                     id = "aud_${aus.itag}",
                     label = "${aus.averageBitrate} kbps",
-                    ext = aus.format?.suffix?.uppercase() ?: "M4A",
+                    ext = cleanExt,
                     codec = simplifyCodec(aus.codec),
                     sizeText = formatSize(aBytes),
                     isAudioOnly = true,
