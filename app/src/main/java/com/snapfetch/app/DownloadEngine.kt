@@ -225,6 +225,7 @@ object DownloadEngine {
             val tempDir = File(context.cacheDir, "dl_$taskId").apply { mkdirs() }
             try {
                 val opt = task.option
+                var directFailReason = ""
 
                 var outFile: File? = if (
                     opt.directUrl != null &&
@@ -232,11 +233,17 @@ object DownloadEngine {
                     !SettingsStore.sponsorBlock.value &&
                     !SettingsStore.embedSubtitles.value
                 ) {
-                    tryDirectNewPipePipeline(context, taskId, task, tempDir)
-                } else null
+                    tryDirectNewPipePipeline(context, taskId, task, tempDir) { reason ->
+                        directFailReason = reason
+                    }
+                } else {
+                    directFailReason = if (opt.directUrl == null) "no-direct" else "ytdlp-mode"
+                    null
+                }
 
                 if (outFile == null && !pausedIds.contains(taskId) && !cancelledIds.contains(taskId)) {
-                    updateTask(taskId) { it.copy(status = "Resolving via yt-dlp...") }
+                    val label = if (directFailReason.isNotBlank()) "Fast yt-dlp ($directFailReason)..." else "Fast yt-dlp..."
+                    updateTask(taskId) { it.copy(status = label) }
                     outFile = runYtDlpWithStrategies(context, taskId, task, tempDir)
                 }
 
@@ -293,26 +300,52 @@ object DownloadEngine {
         }
     }
 
-    private fun buildNewPipeStreamRequest(url: String, existingBytes: Long, usePost: Boolean): okhttp3.Request {
-        val isVisionOs = runCatching { YoutubeParsingHelper.isVisionOsStreamingUrl(url) }.getOrDefault(false)
-        val ua = if (isVisionOs) {
-            runCatching { YoutubeParsingHelper.getVisionOsUserAgent(NewPipe.getPreferredLocalization()) }
-                .getOrDefault("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0")
-        } else {
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
-        }
+    /** URL-এর ক্লায়েন্ট (c=WEB / ANDROID / ANDROID_VR / IOS / VISIONOS) অনুযায়ী সঠিক হেডার দেয় */
+    private fun buildClientMatchedRequest(
+        url: String,
+        existingBytes: Long,
+        mode: Int // 0 = Client-matched GET, 1 = Client-matched POST, 2 = Plain clean GET (No Origin/UA)
+    ): okhttp3.Request {
+        val builder = okhttp3.Request.Builder().url(url)
 
-        val builder = okhttp3.Request.Builder()
-            .url(url)
-            .header("User-Agent", ua)
-            .header("Origin", "https://www.youtube.com")
-            .header("Referer", "https://www.youtube.com")
-            .header("Sec-Fetch-Dest", "empty")
+        if (mode != 2) {
+            val isWeb = url.contains("c=WEB", true) || url.contains("c=MWEB", true) || url.contains("c=TV", true)
+            val isVisionOs = runCatching { YoutubeParsingHelper.isVisionOsStreamingUrl(url) }.getOrDefault(false)
+            val isAndroidVr = url.contains("c=ANDROID_VR", true)
+            val isAndroid = url.contains("c=ANDROID", true) && !isAndroidVr
+            val isIos = url.contains("c=IOS", true)
+
+            when {
+                isWeb -> {
+                    builder.header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0")
+                    builder.header("Origin", "https://www.youtube.com")
+                    builder.header("Referer", "https://www.youtube.com")
+                    builder.header("Sec-Fetch-Dest", "empty")
+                }
+                isVisionOs -> {
+                    val vUa = runCatching { YoutubeParsingHelper.getVisionOsUserAgent(NewPipe.getPreferredLocalization()) }
+                        .getOrDefault("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15")
+                    builder.header("User-Agent", vUa)
+                }
+                isAndroidVr -> {
+                    builder.header("User-Agent", "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip")
+                }
+                isAndroid -> {
+                    builder.header("User-Agent", "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip")
+                }
+                isIos -> {
+                    builder.header("User-Agent", "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)")
+                }
+                else -> {
+                    builder.header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0")
+                }
+            }
+        }
 
         if (existingBytes > 0L) {
             builder.header("Range", "bytes=$existingBytes-")
         }
-        if (usePost) {
+        if (mode == 1) {
             builder.post(byteArrayOf(0x78, 0).toRequestBody())
         } else {
             builder.get()
@@ -324,11 +357,12 @@ object DownloadEngine {
         context: Context,
         taskId: String,
         task: DownloadTaskItem,
-        tempDir: File
+        tempDir: File,
+        onFailReason: (String) -> Unit
     ): File? = coroutineScope {
         val opt = task.option
-        val primaryUrl = opt.directUrl ?: return@coroutineScope null
-        val client = DownloaderImpl.clientOrNull() ?: return@coroutineScope null
+        val primaryUrl = opt.directUrl ?: run { onFailReason("no-url"); return@coroutineScope null }
+        val client = DownloaderImpl.clientOrNull() ?: run { onFailReason("no-client"); return@coroutineScope null }
 
         val coverFuture = async(Dispatchers.IO) {
             downloadCoverAsJpeg(client, opt.thumbnailUrl, task.url, File(tempDir, "cover.jpg"))
@@ -369,12 +403,15 @@ object DownloadEngine {
 
         if (opt.isAudioOnly) {
             val rawAudio = File(tempDir, "raw_audio.bin")
-            val ok = downloadResumableStream(
+            val err = downloadResumableStream(
                 taskId, client, primaryUrl, opt.directAudioBytes, rawAudio,
                 onTotalKnown = { audioTotal.set(it) },
                 onBytes = { audioDone.set(it); reportCombinedProgress() }
             )
-            if (!ok) return@coroutineScope null
+            if (err != null) {
+                onFailReason("aud-$err")
+                return@coroutineScope null
+            }
             reportCombinedProgress(force = true)
 
             val coverJpg = coverFuture.await()
@@ -394,17 +431,22 @@ object DownloadEngine {
                     runLocalFfmpeg(context, listOf("-y") + trimArgs + listOf("-i", rawAudio.absolutePath, "-vn", "-c:a", "copy") + meta + listOf(finalFile.absolutePath))
                 }
             }
-            return@coroutineScope if (ffmpegOk && finalFile.exists() && finalFile.length() > 4096L) finalFile else null
+            if (ffmpegOk && finalFile.exists() && finalFile.length() > 4096L) return@coroutineScope finalFile
+            onFailReason("ffmpeg-aud")
+            return@coroutineScope null
         }
 
         if (opt.isMuxed || opt.directAudioUrl == null) {
             val rawVideo = File(tempDir, "raw_muxed.mp4")
-            val ok = downloadResumableStream(
+            val err = downloadResumableStream(
                 taskId, client, primaryUrl, opt.directVideoBytes, rawVideo,
                 onTotalKnown = { videoTotal.set(it) },
                 onBytes = { videoDone.set(it); reportCombinedProgress() }
             )
-            if (!ok) return@coroutineScope null
+            if (err != null) {
+                onFailReason("mux-$err")
+                return@coroutineScope null
+            }
             reportCombinedProgress(force = true)
 
             val coverJpg = coverFuture.await()
@@ -436,9 +478,12 @@ object DownloadEngine {
             )
         }
 
-        val okVideo = videoJob.await()
-        val okAudio = audioJob.await()
-        if (!okVideo || !okAudio) return@coroutineScope null
+        val errV = videoJob.await()
+        val errA = audioJob.await()
+        if (errV != null || errA != null) {
+            onFailReason(errV ?: errA ?: "dl-err")
+            return@coroutineScope null
+        }
         reportCombinedProgress(force = true)
 
         val coverJpg = coverFuture.await()
@@ -458,9 +503,11 @@ object DownloadEngine {
                 return@coroutineScope finalFile
             }
         }
+        onFailReason("ffmpeg-vid")
         null
     }
 
+    /** সফল হলে null রিটার্ন করে, নাহলে ছোট এরর কোড রিটার্ন করে */
     private fun downloadResumableStream(
         taskId: String,
         client: okhttp3.OkHttpClient,
@@ -469,32 +516,35 @@ object DownloadEngine {
         destFile: File,
         onTotalKnown: (Long) -> Unit,
         onBytes: (Long) -> Unit
-    ): Boolean {
-        var usePost = false
+    ): String? {
+        var mode = 0 // 0=Client GET, 1=Client POST, 2=Clean Plain GET
         var attempts = 0
+        var lastErr = "net"
 
-        while (attempts < 4) {
-            if (pausedIds.contains(taskId) || cancelledIds.contains(taskId)) return false
+        while (attempts < 5) {
+            if (pausedIds.contains(taskId) || cancelledIds.contains(taskId)) return "paused"
             val existing = if (destFile.exists()) destFile.length() else 0L
             if (knownSize > 0L && existing >= knownSize) {
                 onTotalKnown(knownSize)
                 onBytes(existing)
-                return true
+                return null
             }
 
             try {
-                val req = buildNewPipeStreamRequest(url, existing, usePost)
+                val req = buildClientMatchedRequest(url, existing, mode)
                 client.newCall(req).execute().use { res ->
-                    if (res.code == 416 && existing > 0L) return true
+                    if (res.code == 416 && existing > 0L) return null
                     if (res.code == 403 || res.code == 401 || res.code == 405) {
-                        if (!usePost) {
-                            usePost = true
+                        lastErr = "http-${res.code}"
+                        if (mode < 2) {
+                            mode++
                             attempts++
                             return@use
                         }
-                        return false
+                        return lastErr
                     }
                     if (!res.isSuccessful) {
+                        lastErr = "http-${res.code}"
                         attempts++
                         return@use
                     }
@@ -515,7 +565,7 @@ object DownloadEngine {
                             val buf = ByteArray(64 * 1024)
                             var read: Int
                             while (inp.read(buf).also { read = it } != -1) {
-                                if (pausedIds.contains(taskId) || cancelledIds.contains(taskId)) return false
+                                if (pausedIds.contains(taskId) || cancelledIds.contains(taskId)) return "paused"
                                 out.write(buf, 0, read)
                                 downloaded += read
                                 onBytes(downloaded)
@@ -525,15 +575,16 @@ object DownloadEngine {
 
                     val finishedLen = destFile.length()
                     if (totalLen <= 0L || finishedLen >= totalLen - 1024L) {
-                        return finishedLen > 4096L
+                        return if (finishedLen > 4096L) null else "empty"
                     }
                     attempts++
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                lastErr = e.javaClass.simpleName
                 attempts++
             }
         }
-        return false
+        return lastErr
     }
 
     private fun downloadCoverAsJpeg(client: okhttp3.OkHttpClient, thumbUrl: String, videoUrl: String, destJpg: File): File? {
@@ -812,13 +863,14 @@ object DownloadEngine {
         val hasCookies = cookieFile.exists() && cookieFile.length() > 20L
         val qjs = File(context.applicationInfo.nativeLibraryDir, "libqjs.so")
 
+        // android_vr সবথেকে ফাস্ট (কোনো JS solver লাগে না)
         val strategies = if (hasCookies) {
             listOf<String?>(null)
         } else {
             listOf(
-                null,
+                "youtube:player_client=android_vr",
                 "youtube:player_client=tv_simply,web_embedded",
-                "youtube:player_client=mweb,default,-android_sdkless",
+                null,
                 "FORMAT_18_NUCLEAR"
             )
         }
