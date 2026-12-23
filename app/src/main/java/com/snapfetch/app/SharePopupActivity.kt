@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -35,13 +37,13 @@ class SharePopupActivity : ComponentActivity() {
         }
 
         setContent {
-            MaterialTheme {
+            SnapFetchTheme {
                 FormatPickerSheet(
                     url = url,
                     onDismiss = { finish() },
-                    onSelectFormat = { media, opt ->
-                        DownloadEngine.startDownload(applicationContext, url, media.title, opt)
-                        Toast.makeText(this, "Downloading: ${opt.label} (${opt.ext})", Toast.LENGTH_SHORT).show()
+                    onStartDownload = { media, opt ->
+                        DownloadEngine.enqueue(applicationContext, url, media.title, opt)
+                        Toast.makeText(this, "Started: ${opt.label} (${opt.ext})", Toast.LENGTH_SHORT).show()
                         finish()
                     }
                 )
@@ -55,42 +57,57 @@ class SharePopupActivity : ComponentActivity() {
 fun FormatPickerSheet(
     url: String,
     onDismiss: () -> Unit,
-    onSelectFormat: (ExtractedMedia, MediaFormatOption) -> Unit
+    onStartDownload: (ExtractedMedia, MediaFormatOption) -> Unit
 ) {
     val context = LocalContext.current
     var media by remember { mutableStateOf<ExtractedMedia?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedOption by remember { mutableStateOf<MediaFormatOption?>(null) }
+    var retryTick by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(url) {
+    LaunchedEffect(url, retryTick) {
+        errorMsg = null
+        media = null
         try {
-            media = FastExtractor.extract(context, url)
+            val res = FastExtractor.extract(context, url)
+            media = res
+            selectedOption = res.videoOptions.firstOrNull() ?: res.audioOptions.firstOrNull()
         } catch (e: Exception) {
             errorMsg = e.message ?: "Failed to load formats"
         }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp)
+                .padding(bottom = 20.dp)
         ) {
             when {
                 errorMsg != null -> {
-                    Text("Error: $errorMsg", color = MaterialTheme.colorScheme.error)
+                    Text(errorMsg!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
                     Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { retryTick++ }) { Text("Retry") }
+                        OutlinedButton(onClick = {
+                            context.startActivity(Intent(context, YtLoginActivity::class.java))
+                        }) { Text("YT Login") }
+                    }
                 }
                 media == null -> {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(24.dp),
+                        modifier = Modifier.fillMaxWidth().padding(28.dp),
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         CircularProgressIndicator(modifier = Modifier.size(24.dp))
                         Spacer(Modifier.width(12.dp))
-                        Text("Fetching fast resolutions...")
+                        Text("Fetching resolutions...", style = MaterialTheme.typography.bodyMedium)
                     }
                 }
                 else -> {
@@ -99,38 +116,71 @@ fun FormatPickerSheet(
                         AsyncImage(
                             model = m.thumbnailUrl,
                             contentDescription = null,
-                            modifier = Modifier.size(88.dp, 54.dp).clip(RoundedCornerShape(8.dp)),
+                            modifier = Modifier.size(96.dp, 58.dp).clip(RoundedCornerShape(12.dp)),
                             contentScale = ContentScale.Crop
                         )
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(m.title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
-                            Text(m.uploader, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                            Text(m.uploader, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                         }
                     }
 
                     Spacer(Modifier.height(12.dp))
 
                     TabRow(selectedTabIndex = selectedTab) {
-                        Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("Video (${m.videoOptions.size})") })
-                        Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Audio (${m.audioOptions.size})") })
+                        Tab(selected = selectedTab == 0, onClick = {
+                            selectedTab = 0
+                            selectedOption = m.videoOptions.firstOrNull()
+                        }, text = { Text("Video (${m.videoOptions.size})") })
+                        Tab(selected = selectedTab == 1, onClick = {
+                            selectedTab = 1
+                            selectedOption = m.audioOptions.firstOrNull()
+                        }, text = { Text("Audio (${m.audioOptions.size})") })
                     }
 
                     Spacer(Modifier.height(8.dp))
 
                     val itemsList = if (selectedTab == 0) m.videoOptions else m.audioOptions
-                    LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                    LazyColumn(modifier = Modifier.heightIn(max = 280.dp)) {
                         items(itemsList) { opt ->
-                            ListItem(
-                                headlineContent = { Text("${opt.label}  •  ${opt.ext}", fontWeight = FontWeight.Medium) },
-                                supportingContent = { Text("Codec: ${opt.codec}") },
-                                trailingContent = {
-                                    AssistChip(onClick = { onSelectFormat(m, opt) }, label = { Text(opt.sizeText) })
-                                },
-                                modifier = Modifier.clickable { onSelectFormat(m, opt) }
-                            )
-                            HorizontalDivider()
+                            val isSelected = selectedOption?.id == opt.id
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                                else MaterialTheme.colorScheme.surface,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 3.dp)
+                                    .clickable { selectedOption = opt }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    RadioButton(selected = isSelected, onClick = { selectedOption = opt })
+                                    Spacer(Modifier.width(6.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("${opt.label} • ${opt.ext}", fontWeight = FontWeight.Medium)
+                                        Text(opt.codec, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    AssistChip(onClick = { selectedOption = opt }, label = { Text(opt.sizeText) })
+                                }
+                            }
                         }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+
+                    Button(
+                        onClick = { selectedOption?.let { onStartDownload(m, it) } },
+                        enabled = selectedOption != null,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().height(50.dp)
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Download Now", fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
