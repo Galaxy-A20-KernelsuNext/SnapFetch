@@ -1,23 +1,48 @@
 package com.snapfetch.app
 
+import android.content.Context
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
+import java.io.File
 import java.util.concurrent.TimeUnit
 
-class DownloaderImpl private constructor() : Downloader() {
-    private val client = OkHttpClient.Builder()
+class DownloaderImpl private constructor(private val appContext: Context) : Downloader() {
+
+    val sharedClient: OkHttpClient = OkHttpClient.Builder()
         .readTimeout(30, TimeUnit.SECONDS)
         .connectTimeout(15, TimeUnit.SECONDS)
         .build()
 
+    private fun readYouTubeCookieHeader(): String? {
+        val file = File(appContext.filesDir, "yt_cookies.txt")
+        if (!file.exists() || file.length() < 20L) return null
+        val pairs = mutableListOf<String>()
+        runCatching {
+            file.forEachLine { line ->
+                if (line.isNotBlank() && !line.startsWith("#")) {
+                    val cols = line.split("\t")
+                    if (cols.size >= 7 && cols[5].isNotBlank()) {
+                        pairs.add("${cols[5]}=${cols[6]}")
+                    }
+                }
+            }
+        }
+        return if (pairs.isNotEmpty()) pairs.joinToString("; ") else null
+    }
+
     override fun execute(request: Request): Response {
+        val url = request.url()
         val builder = okhttp3.Request.Builder()
-            .url(request.url())
+            .url(url)
             .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0")
+
+        if (url.contains("youtube.com", true) || url.contains("googlevideo.com", true)) {
+            readYouTubeCookieHeader()?.let { builder.addHeader("Cookie", it) }
+        }
 
         request.headers().forEach { (key, values) ->
             values.forEach { value -> builder.addHeader(key, value) }
@@ -30,9 +55,9 @@ class DownloaderImpl private constructor() : Downloader() {
             else -> builder.get()
         }
 
-        client.newCall(builder.build()).execute().use { res ->
+        sharedClient.newCall(builder.build()).execute().use { res ->
             if (res.code == 429) {
-                throw ReCaptchaException("reCaptcha Challenge requested", request.url())
+                throw ReCaptchaException("reCaptcha Challenge requested", url)
             }
             val resBody = res.body?.string().orEmpty()
             return Response(
@@ -46,7 +71,14 @@ class DownloaderImpl private constructor() : Downloader() {
     }
 
     companion object {
+        @Volatile
         private var instance: DownloaderImpl? = null
-        fun init(): DownloaderImpl = instance ?: DownloaderImpl().also { instance = it }
+
+        fun init(context: Context): DownloaderImpl =
+            instance ?: synchronized(this) {
+                instance ?: DownloaderImpl(context.applicationContext).also { instance = it }
+            }
+
+        fun clientOrNull(): OkHttpClient? = instance?.sharedClient
     }
 }
