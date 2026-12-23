@@ -12,8 +12,8 @@ android {
         applicationId = "com.snapfetch.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
     }
 
     splits {
@@ -52,19 +52,18 @@ dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.core:core-ktx:1.15.0")
     implementation("io.coil-kt:coil-compose:2.7.0")
 
-    // Fast YouTube Resolution Engine (Updated)
     implementation("com.github.teamnewpipe:NewPipeExtractor:v0.27.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
-    // Universal Downloader + FFmpeg
     val ytdlVer = "0.18.1"
     implementation("io.github.junkfood02.youtubedl-android:library:$ytdlVer")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$ytdlVer")
 
-    // Scoped Storage (Folder Picker)
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }
