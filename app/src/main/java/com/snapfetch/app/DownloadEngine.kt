@@ -8,10 +8,9 @@ import android.media.MediaExtractor
 import android.media.MediaMuxer
 import android.net.Uri
 import com.yausername.ffmpeg.FFmpeg
-import com.yausername.youtubedl_android.YoutubeDL
-import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -27,6 +26,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 enum class TaskState { QUEUED, DOWNLOADING, PAUSED, COMPLETED, ERROR }
@@ -53,9 +53,9 @@ object DownloadEngine {
     val tasks = _tasks.asStateFlow()
 
     private val activeIds = Collections.synchronizedSet(mutableSetOf<String>())
+    private val activeJobs = ConcurrentHashMap<String, Job>()
     private val pausedIds = Collections.synchronizedSet(mutableSetOf<String>())
     private val cancelledIds = Collections.synchronizedSet(mutableSetOf<String>())
-    private val speedRegex = Regex("at\\s+(\\S+/s)")
 
     fun loadHistory(context: Context) {
         val file = File(context.filesDir, "history.json")
@@ -98,19 +98,11 @@ object DownloadEngine {
         val arr = JSONArray()
         completed.forEach { t ->
             arr.put(JSONObject().apply {
-                put("id", t.id)
-                put("url", t.url)
-                put("title", t.title)
-                put("uploader", t.uploader)
-                put("optId", t.option.id)
-                put("optLabel", t.option.label)
-                put("optExt", t.option.ext)
-                put("optCodec", t.option.codec)
-                put("isAudio", t.option.isAudioOnly)
-                put("maxHeight", t.option.maxHeight ?: 0)
-                put("status", t.status)
-                put("savedUri", t.savedUri?.toString().orEmpty())
-                put("mimeType", t.mimeType)
+                put("id", t.id); put("url", t.url); put("title", t.title); put("uploader", t.uploader)
+                put("optId", t.option.id); put("optLabel", t.option.label); put("optExt", t.option.ext)
+                put("optCodec", t.option.codec); put("isAudio", t.option.isAudioOnly)
+                put("maxHeight", t.option.maxHeight ?: 0); put("status", t.status)
+                put("savedUri", t.savedUri?.toString().orEmpty()); put("mimeType", t.mimeType)
             })
         }
         runCatching { File(context.filesDir, "history.json").writeText(arr.toString()) }
@@ -148,7 +140,7 @@ object DownloadEngine {
 
     fun pauseTask(context: Context, taskId: String) {
         pausedIds.add(taskId)
-        YoutubeDL.getInstance().destroyProcessById(taskId)
+        activeJobs.remove(taskId)?.cancel()
         updateTask(taskId) { it.copy(state = TaskState.PAUSED, status = "Paused", speedText = "") }
         activeIds.remove(taskId)
         tryStartNext(context.applicationContext)
@@ -165,7 +157,7 @@ object DownloadEngine {
 
     fun cancelTask(context: Context, taskId: String) {
         cancelledIds.add(taskId)
-        YoutubeDL.getInstance().destroyProcessById(taskId)
+        activeJobs.remove(taskId)?.cancel()
         activeIds.remove(taskId)
         File(context.cacheDir, "dl_$taskId").deleteRecursively()
         _tasks.update { list -> list.filterNot { it.id == taskId } }
@@ -195,100 +187,117 @@ object DownloadEngine {
         val task = _tasks.value.find { it.id == taskId } ?: run { activeIds.remove(taskId); return }
         updateTask(taskId) { it.copy(state = TaskState.DOWNLOADING, status = "Connecting...", errorMsg = null) }
 
-        scope.launch {
+        val job = scope.launch {
             val tempDir = File(context.cacheDir, "dl_$taskId").apply { mkdirs() }
             try {
-                val opt = task.option
-                var directFailReason = ""
-
-                var outFile: File? = if (
-                    opt.directUrl != null &&
-                    !SettingsStore.preferYtDlpEngine.value &&
-                    !SettingsStore.sponsorBlock.value &&
-                    !SettingsStore.embedSubtitles.value
-                ) {
-                    tryDirectNewPipePipeline(context, taskId, task, tempDir) { reason ->
-                        directFailReason = reason
-                        DebugLog.log("DL", "Direct failed: $reason")
-                    }
+                var currentOption = task.option
+                var failReason = ""
+                var outFile: File? = if (currentOption.directUrl != null) {
+                    downloadAndProcessOption(context, taskId, task.copy(option = currentOption), tempDir) { failReason = it }
                 } else {
-                    directFailReason = if (opt.directUrl == null) "no-direct" else "ytdlp-mode"
+                    failReason = "no-url"
                     null
                 }
 
+                // যদি সরাসরি লিংক না থাকে বা 403 আসে -> Hidden WebView Sniffer দিয়ে ফ্রেশ লিংক ধরে ডাউনলোড!
                 if (outFile == null && !pausedIds.contains(taskId) && !cancelledIds.contains(taskId)) {
-                    val label = if (directFailReason.isNotBlank()) "Fallback yt-dlp ($directFailReason)..." else "Fallback yt-dlp..."
-                    updateTask(taskId) { it.copy(status = label) }
-                    outFile = runYtDlpWithStrategies(context, taskId, task, tempDir)
+                    val ytId = FastExtractor.extractYouTubeId(task.url)
+                    if (ytId != null) {
+                        updateTask(taskId) { it.copy(status = "Capturing via Browser ($failReason)...") }
+                        val sniffed = WebViewSniffer.sniffYouTube(context, ytId, currentOption.maxHeight)
+                        if (sniffed != null) {
+                            val rebuilt = FastExtractor.buildFromSniffedYouTube(sniffed)
+                            val matched = if (currentOption.isAudioOnly) {
+                                rebuilt.audioOptions.firstOrNull { it.ext.equals(currentOption.ext, true) }
+                                    ?: rebuilt.audioOptions.firstOrNull()
+                            } else {
+                                rebuilt.videoOptions.firstOrNull { it.maxHeight == currentOption.maxHeight && it.ext.equals(currentOption.ext, true) && it.directUrl != null }
+                                    ?: rebuilt.videoOptions.firstOrNull { it.maxHeight == currentOption.maxHeight && it.directUrl != null }
+                                    ?: rebuilt.videoOptions.firstOrNull { it.directUrl != null }
+                            }
+                            if (matched?.directUrl != null) {
+                                currentOption = matched
+                                outFile = downloadAndProcessOption(context, taskId, task.copy(option = matched), tempDir) { failReason = it }
+                            }
+                        }
+                    } else if (failReason.isNotBlank()) {
+                        updateTask(taskId) { it.copy(status = "Re-capturing page...") }
+                        val media = runCatching { FastExtractor.extract(context, task.url) }.getOrNull()
+                        val matched = if (currentOption.isAudioOnly) media?.audioOptions?.firstOrNull() else media?.videoOptions?.firstOrNull()
+                        if (matched?.directUrl != null) {
+                            currentOption = matched
+                            outFile = downloadAndProcessOption(context, taskId, task.copy(option = matched), tempDir) { failReason = it }
+                        }
+                    }
                 }
 
                 if (pausedIds.contains(taskId)) return@launch
-                if (cancelledIds.contains(taskId)) {
-                    tempDir.deleteRecursively()
-                    return@launch
-                }
+                if (cancelledIds.contains(taskId)) { tempDir.deleteRecursively(); return@launch }
 
                 updateTask(taskId) { it.copy(status = "Saving to folder...", progress = 0.99f) }
 
                 val savedUri = if (outFile != null && outFile.exists() && outFile.length() > 1024L) {
-                    StorageHelper.moveTempToTarget(context, outFile, opt.isAudioOnly, task.uploader)
+                    StorageHelper.moveTempToTarget(context, outFile, currentOption.isAudioOnly, task.uploader)
                 } else null
 
                 tempDir.deleteRecursively()
 
                 if (savedUri != null) {
-                    DebugLog.log("DL", "Saved OK: ${opt.label} ${opt.ext}")
+                    DebugLog.log("DL", "Saved OK: ${currentOption.label} ${currentOption.ext}")
                     SettingsStore.recordDownloadedUrl(context, task.url)
                     updateTask(taskId) {
-                        it.copy(state = TaskState.COMPLETED, progress = 1f, speedText = "", status = "Saved to ${StorageHelper.getFolderDisplayName(context, opt.isAudioOnly)} ✓", savedUri = savedUri)
+                        it.copy(state = TaskState.COMPLETED, progress = 1f, speedText = "", status = "Saved to ${StorageHelper.getFolderDisplayName(context, currentOption.isAudioOnly)} ✓", savedUri = savedUri)
                     }
                     if (!SettingsStore.incognitoMode.value) persistHistory(context)
                     DownloadService.showCompletedNotification(context, taskId, task.title, savedUri, task.mimeType)
                 } else {
-                    updateTask(taskId) { it.copy(state = TaskState.ERROR, status = "Failed", errorMsg = "Could not download or save file") }
+                    updateTask(taskId) { it.copy(state = TaskState.ERROR, status = "Failed", errorMsg = "Could not download ($failReason)") }
                 }
             } catch (e: Exception) {
                 if (pausedIds.contains(taskId)) return@launch
                 if (cancelledIds.contains(taskId)) { tempDir.deleteRecursively(); return@launch }
                 tempDir.deleteRecursively()
                 val msg = e.message?.lines()?.lastOrNull { it.isNotBlank() }?.take(120) ?: "Download failed"
-                DebugLog.log("DL", "Task error: $msg")
+                DebugLog.log("DL", "Task err: $msg")
                 updateTask(taskId) { it.copy(state = TaskState.ERROR, status = "Failed", speedText = "", errorMsg = msg) }
             } finally {
+                activeJobs.remove(taskId)
                 activeIds.remove(taskId)
                 tryStartNext(context)
                 DownloadService.stopIfIdle(context)
             }
         }
+        activeJobs[taskId] = job
     }
 
-    private fun buildClientMatchedRequest(url: String, existingBytes: Long, mode: Int): okhttp3.Request {
+    private fun buildStreamRequest(url: String, existingBytes: Long, customHeaders: Map<String, String>, mode: Int): okhttp3.Request {
         val builder = okhttp3.Request.Builder().url(url)
         if (mode != 2) {
-            val isTv = url.contains("c=TVHTML5", true) || url.contains("c=TV", true)
-            val isWeb = url.contains("c=WEB", true) || url.contains("c=MWEB", true)
-            val isVisionOs = url.contains("c=VISIONOS", true) || runCatching { YoutubeParsingHelper.isVisionOsStreamingUrl(url) }.getOrDefault(false)
-            val isIos = url.contains("c=IOS", true)
-            val isAndroidVr = url.contains("c=ANDROID_VR", true)
-            val isAndroid = url.contains("c=ANDROID", true) && !isAndroidVr
+            if (customHeaders.isNotEmpty()) {
+                customHeaders.forEach { (k, v) -> builder.header(k, v) }
+            } else {
+                val isTv = url.contains("c=TVHTML5", true) || url.contains("c=TV", true)
+                val isWeb = url.contains("c=WEB", true) || url.contains("c=MWEB", true)
+                val isVisionOs = url.contains("c=VISIONOS", true) || runCatching { YoutubeParsingHelper.isVisionOsStreamingUrl(url) }.getOrDefault(false)
+                val isIos = url.contains("c=IOS", true)
+                val isAndroid = url.contains("c=ANDROID", true)
 
-            when {
-                isTv -> {
-                    builder.header("User-Agent", "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version")
-                    builder.header("Origin", "https://www.youtube.com")
-                    builder.header("Referer", "https://www.youtube.com/")
+                when {
+                    isTv -> {
+                        builder.header("User-Agent", "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version")
+                        builder.header("Origin", "https://www.youtube.com")
+                        builder.header("Referer", "https://www.youtube.com/")
+                    }
+                    isVisionOs -> builder.header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15")
+                    isIos -> builder.header("User-Agent", "com.google.ios.youtube/21.03.2 (iPhone16,2; U; CPU iOS 18_7_2 like Mac OS X)")
+                    isWeb -> {
+                        builder.header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+                        builder.header("Origin", "https://www.youtube.com")
+                        builder.header("Referer", "https://www.youtube.com/")
+                    }
+                    isAndroid -> builder.header("User-Agent", "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip")
+                    else -> builder.header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
                 }
-                isVisionOs -> builder.header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15")
-                isIos -> builder.header("User-Agent", "com.google.ios.youtube/21.03.2 (iPhone16,2; U; CPU iOS 18_7_2 like Mac OS X)")
-                isWeb -> {
-                    builder.header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0")
-                    builder.header("Origin", "https://www.youtube.com")
-                    builder.header("Referer", "https://www.youtube.com")
-                    builder.header("Sec-Fetch-Dest", "empty")
-                }
-                isAndroidVr -> builder.header("User-Agent", "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip")
-                isAndroid -> builder.header("User-Agent", "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip")
-                else -> builder.header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0")
             }
         }
         if (existingBytes > 0L) builder.header("Range", "bytes=$existingBytes-")
@@ -296,7 +305,7 @@ object DownloadEngine {
         return builder.build()
     }
 
-    private suspend fun tryDirectNewPipePipeline(
+    private suspend fun downloadAndProcessOption(
         context: Context,
         taskId: String,
         task: DownloadTaskItem,
@@ -315,6 +324,16 @@ object DownloadEngine {
         val outExt = opt.ext.lowercase()
         val finalExt = if (opt.isAudioOnly && outExt == "opus") "ogg" else outExt
         val finalFile = File(tempDir, "$baseName.$finalExt")
+
+        // HLS (.m3u8) স্ট্রিম হলে সরাসরি FFmpeg দিয়ে নামিয়ে কনভার্ট করা
+        if (primaryUrl.contains(".m3u8", true)) {
+            updateTask(taskId) { it.copy(status = "Downloading HLS stream...", progress = 0.5f) }
+            val trimArgs = buildFfmpegTrimArgs(task.trimRange)
+            val ok = runLocalFfmpeg(context, listOf("-y") + trimArgs + listOf("-i", primaryUrl, "-c", "copy", "-bsf:a", "aac_adtstoasc", finalFile.absolutePath))
+            if (ok && finalFile.exists() && finalFile.length() > 4096L) return@coroutineScope finalFile
+            onFailReason("hls-err")
+            return@coroutineScope null
+        }
 
         val videoDone = AtomicLong(0L)
         val audioDone = AtomicLong(0L)
@@ -346,7 +365,7 @@ object DownloadEngine {
 
         if (opt.isAudioOnly) {
             val rawAudio = File(tempDir, "raw_audio.bin")
-            val err = downloadResumableStream(taskId, client, primaryUrl, opt.directAudioBytes, rawAudio, { audioTotal.set(it) }) {
+            val err = downloadResumableStream(taskId, client, primaryUrl, opt.directAudioBytes, opt.customHeaders, rawAudio, { audioTotal.set(it) }) {
                 audioDone.set(it); reportCombinedProgress()
             }
             if (err != null) { onFailReason("aud-$err"); return@coroutineScope null }
@@ -373,7 +392,7 @@ object DownloadEngine {
 
         if (opt.isMuxed || opt.directAudioUrl == null) {
             val rawVideo = File(tempDir, "raw_muxed.mp4")
-            val err = downloadResumableStream(taskId, client, primaryUrl, opt.directVideoBytes, rawVideo, { videoTotal.set(it) }) {
+            val err = downloadResumableStream(taskId, client, primaryUrl, opt.directVideoBytes, opt.customHeaders, rawVideo, { videoTotal.set(it) }) {
                 videoDone.set(it); reportCombinedProgress()
             }
             if (err != null) { onFailReason("mux-$err"); return@coroutineScope null }
@@ -394,12 +413,12 @@ object DownloadEngine {
         val rawAudio = File(tempDir, "raw_audio.bin")
 
         val videoJob = async(Dispatchers.IO) {
-            downloadResumableStream(taskId, client, primaryUrl, opt.directVideoBytes, rawVideo, { videoTotal.set(it) }) {
+            downloadResumableStream(taskId, client, primaryUrl, opt.directVideoBytes, opt.customHeaders, rawVideo, { videoTotal.set(it) }) {
                 videoDone.set(it); reportCombinedProgress()
             }
         }
         val audioJob = async(Dispatchers.IO) {
-            downloadResumableStream(taskId, client, opt.directAudioUrl, opt.directAudioBytes, rawAudio, { audioTotal.set(it) }) {
+            downloadResumableStream(taskId, client, opt.directAudioUrl, opt.directAudioBytes, opt.customHeaders, rawAudio, { audioTotal.set(it) }) {
                 audioDone.set(it); reportCombinedProgress()
             }
         }
@@ -434,6 +453,7 @@ object DownloadEngine {
         client: okhttp3.OkHttpClient,
         url: String,
         knownSize: Long,
+        customHeaders: Map<String, String>,
         destFile: File,
         onTotalKnown: (Long) -> Unit,
         onBytes: (Long) -> Unit
@@ -450,12 +470,12 @@ object DownloadEngine {
             }
 
             try {
-                val req = buildClientMatchedRequest(url, existing, mode)
+                val req = buildStreamRequest(url, existing, customHeaders, mode)
                 client.newCall(req).execute().use { res ->
                     if (res.code == 416 && existing > 0L) return null
                     if (res.code == 403 || res.code == 401 || res.code == 405) {
                         lastErr = "http-${res.code}"
-                        DebugLog.log("Stream", "HTTP ${res.code} mode=$mode at $existing bytes")
+                        DebugLog.log("Stream", "HTTP ${res.code} mode=$mode at $existing")
                         if (mode < 2) { mode++; attempts++; return@use }
                         return lastErr
                     }
@@ -638,93 +658,6 @@ object DownloadEngine {
             true
         } catch (_: Exception) { outFile.delete(); false }
         finally { runCatching { muxer?.stop() }; runCatching { muxer?.release() }; runCatching { vExt.release() }; runCatching { aExt.release() } }
-    }
-
-    private fun runYtDlpWithStrategies(context: Context, taskId: String, task: DownloadTaskItem, tempDir: File): File? {
-        App.repairYtDlpIfCorrupt(context)
-        val cookieFile = File(context.filesDir, "yt_cookies.txt")
-        val hasCookies = cookieFile.exists() && cookieFile.length() > 20L
-        val qjs = File(context.applicationInfo.nativeLibraryDir, "libqjs.so")
-        val strategies = if (hasCookies) listOf<String?>(null) else listOf(null, "youtube:player_client=visionos", "FORMAT_18_NUCLEAR")
-        var lastError: Exception? = null
-        var lastUiMs = 0L
-
-        for ((idx, strategy) in strategies.withIndex()) {
-            if (pausedIds.contains(taskId) || cancelledIds.contains(taskId)) return null
-            if (idx > 0) updateTask(taskId) { it.copy(status = "Retrying mode ${idx + 1}...") }
-            try {
-                val opt = task.option
-                val rawTpl = if (opt.isAudioOnly) SettingsStore.audioTemplate.value else SettingsStore.videoTemplate.value
-                val formatSelector = if (strategy == "FORMAT_18_NUCLEAR" && !opt.isAudioOnly) "18/best[ext=mp4]/best" else opt.buildYtDlpSelector()
-
-                val request = YoutubeDLRequest(task.url).apply {
-                    addOption("--no-playlist"); addOption("--newline"); addOption("--continue")
-                    addOption("--force-ipv4"); addOption("--no-check-certificates"); addOption("--socket-timeout", "12")
-                    if (qjs.exists()) addOption("--js-runtimes", "quickjs:${qjs.absolutePath}")
-                    if (SettingsStore.trimFilenames.value) addOption("--trim-filenames", "180")
-                    if (SettingsStore.restrictFilenames.value) addOption("--restrict-filenames")
-                    if (SettingsStore.sponsorBlock.value) addOption("--sponsorblock-remove", "sponsor,selfpromo")
-                    if (SettingsStore.embedSubtitles.value && !opt.isAudioOnly) {
-                        addOption("--write-subs"); addOption("--write-auto-subs"); addOption("--sub-langs", "en,bn"); addOption("--embed-subs")
-                    }
-                    task.trimRange?.let { range -> addOption("--download-sections", "*$range"); addOption("--force-keyframes-at-cuts") }
-                    if (hasCookies) addOption("--cookies", cookieFile.absolutePath)
-                    else if (strategy != null && strategy != "FORMAT_18_NUCLEAR") addOption("--extractor-args", strategy)
-                    addOption("--embed-metadata")
-                    addOption("--parse-metadata", "%(uploader,channel,creator|Unknown)s:%(meta_artist)s")
-                    if (!opt.ext.equals("WEBM", true) && !opt.ext.equals("WAV", true)) {
-                        addOption("--embed-thumbnail"); addOption("--convert-thumbnails", "jpg")
-                    }
-                    addOption("-o", "${tempDir.absolutePath}/$rawTpl.%(ext)s")
-                    addOption("-f", formatSelector)
-                    if (opt.isAudioOnly) {
-                        if (opt.ext == "MP3" || opt.ext == "FLAC" || opt.ext == "WAV" || opt.ext == "M4A") {
-                            addOption("-x"); addOption("--audio-format", opt.ext.lowercase())
-                            if (opt.ext == "MP3") addOption("--audio-quality", "${opt.audioBitrateKbps}K") else addOption("--audio-quality", "0")
-                        } else if (opt.ext == "OPUS" || opt.ext == "OGG") {
-                            addOption("-x"); addOption("--audio-format", "opus")
-                        }
-                    } else if (strategy != "FORMAT_18_NUCLEAR") {
-                        addOption("--merge-output-format", when { opt.ext.equals("MKV", true) -> "mkv"; opt.ext.equals("WEBM", true) -> "webm"; else -> "mp4" })
-                    }
-                }
-
-                YoutubeDL.getInstance().execute(request, taskId) { progress, _, line ->
-                    if (pausedIds.contains(taskId) || cancelledIds.contains(taskId)) return@execute
-                    val now = System.currentTimeMillis()
-                    if (progress < 0f && now - lastUiMs < 350) return@execute
-                    lastUiMs = now
-                    val speed = speedRegex.find(line)?.groupValues?.get(1).orEmpty()
-                    val pctInt = progress.toInt().coerceIn(0, 100)
-                    val statusMsg = when {
-                        line.contains("[Merger]") || line.contains("[ffmpeg]") || line.contains("[EmbedThumbnail]") -> "Merging & embedding..."
-                        line.contains("[ExtractAudio]") -> "Converting audio..."
-                        line.contains("[youtube]") -> "Fetching stream..."
-                        line.contains("[info]") -> "Resolving format..."
-                        progress >= 0f -> if (speed.isNotEmpty()) "$pctInt% • $speed" else "$pctInt%"
-                        else -> "Preparing..."
-                    }
-                    updateTask(taskId) {
-                        if (it.state == TaskState.DOWNLOADING) it.copy(progress = if (progress >= 0f) (progress / 100f).coerceIn(0f, 1f) else it.progress, speedText = speed, status = statusMsg) else it
-                    }
-                    DownloadService.updateProgressNotification(context, taskId, task.title, if (progress < 0f) -1 else pctInt, statusMsg)
-                }
-
-                val found = tempDir.listFiles()
-                    ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") && !it.name.endsWith(".temp") && !it.name.endsWith(".jpg") && !it.name.endsWith(".webp") && !it.name.endsWith(".png") && !it.name.endsWith(".vtt") }
-                    ?.maxByOrNull { it.length() }
-                if (found != null && found.length() > 4096L) return found
-            } catch (e: Exception) {
-                val m = e.message.orEmpty()
-                if (m.contains("zlib", true) || m.contains("truncated", true)) {
-                    File(context.noBackupFilesDir, "youtubedl-android/yt-dlp").deleteRecursively()
-                    runCatching { YoutubeDL.getInstance().init(context) }
-                }
-                lastError = e
-            }
-        }
-        if (lastError != null) throw lastError
-        return null
     }
 
     private fun buildFormattedFilename(title: String, uploader: String, isAudio: Boolean): String {
