@@ -1,0 +1,18 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- White Rounded Play Triangle -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,30 C34,26.8 37.5,24.8 40.3,26.4 L78.5,48.6 C81.3,50.2 81.3,54.2 78.5,55.8 L40.3,78.0 C37.5,79.6 34,77.6 34,74.4 Z" />
+    <!-- Lightning Bolt Cutout -->
+    <path
+        android:fillColor="#FFFF3E41"
+        android:pathData="M56,37 L45,53 L53,53 L49,66 L63,49 L54.5,49 Z" />
+    <!-- Bottom Download Arrow -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M50,65 L58,65 L58,74 L65,74 L54,85 L43,74 L50,74 Z" />
+</vector>
