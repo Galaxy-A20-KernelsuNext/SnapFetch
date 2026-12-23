@@ -19,8 +19,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -68,7 +71,7 @@ object DownloadEngine {
                     label = obj.optString("optLabel", "HD"),
                     ext = obj.optString("optExt", "MP4"),
                     codec = obj.optString("optCodec", "Auto"),
-                    sizeText = "~",
+                    sizeText = "Auto",
                     isAudioOnly = obj.optBoolean("isAudio", false),
                     maxHeight = obj.optInt("maxHeight", 0).takeIf { it > 0 }
                 )
@@ -223,7 +226,6 @@ object DownloadEngine {
             try {
                 val opt = task.option
 
-                // Plan A: Fast Resumable Direct Stream + Simultaneous Audio/Video + FFmpeg/MediaMuxer
                 var outFile: File? = if (
                     opt.directUrl != null &&
                     !SettingsStore.preferYtDlpEngine.value &&
@@ -233,7 +235,6 @@ object DownloadEngine {
                     tryDirectNewPipePipeline(context, taskId, task, tempDir)
                 } else null
 
-                // Plan B: yt-dlp Fallback (কেবল যদি ডাইরেক্ট স্ট্রিম 403 দেয় বা অন্য সাইট হয়)
                 if (outFile == null && !pausedIds.contains(taskId) && !cancelledIds.contains(taskId)) {
                     updateTask(taskId) { it.copy(status = "Resolving via yt-dlp...") }
                     outFile = runYtDlpWithStrategies(context, taskId, task, tempDir)
@@ -292,21 +293,31 @@ object DownloadEngine {
         }
     }
 
-    private fun candidateUserAgents(url: String): List<String?> = when {
-        url.contains("c=ANDROID", true) -> listOf(
-            null,
-            "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip",
-            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36"
-        )
-        url.contains("c=IOS", true) -> listOf(
-            null,
-            "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)",
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15"
-        )
-        else -> listOf(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
-            null
-        )
+    private fun buildNewPipeStreamRequest(url: String, existingBytes: Long, usePost: Boolean): okhttp3.Request {
+        val isVisionOs = runCatching { YoutubeParsingHelper.isVisionOsStreamingUrl(url) }.getOrDefault(false)
+        val ua = if (isVisionOs) {
+            runCatching { YoutubeParsingHelper.getVisionOsUserAgent(NewPipe.getPreferredLocalization()) }
+                .getOrDefault("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0")
+        } else {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+        }
+
+        val builder = okhttp3.Request.Builder()
+            .url(url)
+            .header("User-Agent", ua)
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com")
+            .header("Sec-Fetch-Dest", "empty")
+
+        if (existingBytes > 0L) {
+            builder.header("Range", "bytes=$existingBytes-")
+        }
+        if (usePost) {
+            builder.post(byteArrayOf(0x78, 0).toRequestBody())
+        } else {
+            builder.get()
+        }
+        return builder.build()
     }
 
     private suspend fun tryDirectNewPipePipeline(
@@ -356,7 +367,6 @@ object DownloadEngine {
             DownloadService.updateProgressNotification(context, taskId, task.title, if (tot > 0) pctInt else -1, msg)
         }
 
-        // ১) Audio Only Direct Resumable Stream
         if (opt.isAudioOnly) {
             val rawAudio = File(tempDir, "raw_audio.bin")
             val ok = downloadResumableStream(
@@ -387,7 +397,6 @@ object DownloadEngine {
             return@coroutineScope if (ffmpegOk && finalFile.exists() && finalFile.length() > 4096L) finalFile else null
         }
 
-        // ২) Muxed Video (একই স্ট্রিমে ভিডিও+অডিও)
         if (opt.isMuxed || opt.directAudioUrl == null) {
             val rawVideo = File(tempDir, "raw_muxed.mp4")
             val ok = downloadResumableStream(
@@ -409,7 +418,6 @@ object DownloadEngine {
             return@coroutineScope if (finalFile.exists()) finalFile else null
         }
 
-        // ৩) HD Video + Audio একসাথে (Simultaneous Resumable Streaming)
         val rawVideo = File(tempDir, "raw_video.bin")
         val rawAudio = File(tempDir, "raw_audio.bin")
 
@@ -453,7 +461,6 @@ object DownloadEngine {
         null
     }
 
-    /** ক্লিন ও দ্রুত Resumable Streaming GET — কোন অংশ নষ্ট না করে Pause/Resume এবং Auto-Retry করে */
     private fun downloadResumableStream(
         taskId: String,
         client: okhttp3.OkHttpClient,
@@ -463,8 +470,7 @@ object DownloadEngine {
         onTotalKnown: (Long) -> Unit,
         onBytes: (Long) -> Unit
     ): Boolean {
-        val uaList = candidateUserAgents(url)
-        var uaIndex = 0
+        var usePost = false
         var attempts = 0
 
         while (attempts < 4) {
@@ -476,19 +482,13 @@ object DownloadEngine {
                 return true
             }
 
-            val ua = uaList[uaIndex.coerceAtMost(uaList.lastIndex)]
-            val reqBuilder = okhttp3.Request.Builder().url(url)
-            if (ua != null) reqBuilder.header("User-Agent", ua)
-            if (existing > 0L) reqBuilder.header("Range", "bytes=$existing-")
-
             try {
-                client.newCall(reqBuilder.build()).execute().use { res ->
-                    if (res.code == 416 && existing > 0L) {
-                        return true
-                    }
-                    if (res.code == 403 || res.code == 401) {
-                        if (uaIndex < uaList.lastIndex) {
-                            uaIndex++
+                val req = buildNewPipeStreamRequest(url, existing, usePost)
+                client.newCall(req).execute().use { res ->
+                    if (res.code == 416 && existing > 0L) return true
+                    if (res.code == 403 || res.code == 401 || res.code == 405) {
+                        if (!usePost) {
+                            usePost = true
                             attempts++
                             return@use
                         }
@@ -527,7 +527,6 @@ object DownloadEngine {
                     if (totalLen <= 0L || finishedLen >= totalLen - 1024L) {
                         return finishedLen > 4096L
                     }
-                    // নেটওয়ার্ক মাঝপথে ড্রপ করলে ঠিক এখান থেকেই আবার append হবে!
                     attempts++
                 }
             } catch (_: Exception) {
