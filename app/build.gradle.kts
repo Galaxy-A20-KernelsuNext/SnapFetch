@@ -64,6 +64,6 @@ dependencies {
     // শুধু FFmpeg (কোনো yt-dlp Python বাইনারি নেই!)
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
 
-    implementation("androidx.documentfile:documentfile:1.0.1")
+    implementation("androidx.documentfile:documentfile:1.1.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }
