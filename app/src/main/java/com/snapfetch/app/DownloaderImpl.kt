@@ -19,7 +19,7 @@ class DownloaderImpl private constructor(private val appContext: Context) : Down
 
     val sharedClient: OkHttpClient = run {
         val bootstrap = OkHttpClient.Builder()
-            .connectionPool(ConnectionPool(6, 3, TimeUnit.MINUTES))
+            .connectionPool(ConnectionPool(8, 3, TimeUnit.MINUTES))
             .readTimeout(25, TimeUnit.SECONDS)
             .connectTimeout(10, TimeUnit.SECONDS)
             .build()
@@ -71,14 +71,19 @@ class DownloaderImpl private constructor(private val appContext: Context) : Down
         val url = request.url()
         val builder = okhttp3.Request.Builder()
             .url(url)
-            .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0")
 
         if (url.contains("youtube.com", true) || url.contains("googlevideo.com", true)) {
-            readYouTubeCookieHeader()?.let { builder.addHeader("Cookie", it) }
+            readYouTubeCookieHeader()?.let { builder.header("Cookie", it) }
         }
 
         request.headers().forEach { (key, values) ->
-            values.forEach { value -> builder.addHeader(key, value) }
+            if (values.isNotEmpty()) {
+                builder.header(key, values.first())
+                for (i in 1 until values.size) {
+                    builder.addHeader(key, values[i])
+                }
+            }
         }
 
         val body = request.dataToSend()?.toRequestBody()
