@@ -12,8 +12,8 @@ android {
         applicationId = "com.snapfetch.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
     }
 
     splits {
@@ -59,6 +59,7 @@ dependencies {
 
     implementation("com.github.teamnewpipe:NewPipeExtractor:v0.27.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:4.12.0")
 
     val ytdlVer = "0.18.1"
     implementation("io.github.junkfood02.youtubedl-android:library:$ytdlVer")
