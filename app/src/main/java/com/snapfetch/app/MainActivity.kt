@@ -2,17 +2,14 @@ package com.snapfetch.app
 
 import android.Manifest
 import android.content.ClipboardManager
-import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -25,6 +22,7 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -46,28 +44,91 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun HomeScreen() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val windowInfo = LocalWindowInfo.current
+
     var urlInput by remember { mutableStateOf("") }
     var clipboardUrl by remember { mutableStateOf<String?>(null) }
     var activeSheetUrl by remember { mutableStateOf<String?>(null) }
+    var duplicatePendingUrl by remember { mutableStateOf<String?>(null) }
+    var playlistPendingUrl by remember { mutableStateOf<String?>(null) }
+    var loadingPlaylist by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var selectedDlTab by remember { mutableIntStateOf(0) }
+
+    val incognito by SettingsStore.incognitoMode.collectAsState()
+    val tasks by DownloadEngine.tasks.collectAsState()
 
     LaunchedEffect(windowInfo.isWindowFocused) {
         if (windowInfo.isWindowFocused) {
             val cm = context.getSystemService(ClipboardManager::class.java)
             val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-            val found = Regex("https?://\\S+").find(clipText)?.value
+            val found = FastExtractor.extractAllUrls(clipText).firstOrNull()
             clipboardUrl = if (found != null && found != urlInput) found else null
         }
     }
 
-    val tasks by DownloadEngine.tasks.collectAsState()
+    fun triggerFetch(urls: List<String>) {
+        if (urls.isEmpty()) {
+            Toast.makeText(context, "Valid link din", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (urls.size > 1) {
+            val opt = FastExtractor.quickDefaultOption()
+            urls.forEachIndexed { idx, u ->
+                DownloadEngine.enqueue(context.applicationContext, u, "Batch Video #${idx + 1}", "", opt)
+            }
+            Toast.makeText(context, "${urls.size} links added to queue!", Toast.LENGTH_SHORT).show()
+            urlInput = ""
+            return
+        }
+        val single = urls.first()
+        if (FastExtractor.isPlaylistUrl(single)) {
+            playlistPendingUrl = single
+            return
+        }
+        if (SettingsStore.isDuplicateUrl(single)) {
+            duplicatePendingUrl = single
+            return
+        }
+        if (SettingsStore.quickDownloadMode.value) {
+            val opt = FastExtractor.quickDefaultOption()
+            DownloadEngine.enqueue(context.applicationContext, single, "Quick Download", "", opt)
+            Toast.makeText(context, "Quick Download Started (${opt.label})", Toast.LENGTH_SHORT).show()
+            urlInput = ""
+        } else {
+            activeSheetUrl = single
+        }
+    }
+
+    val runningTasks = tasks.filter { it.state == TaskState.DOWNLOADING || it.state == TaskState.PAUSED }
+    val queuedTasks = tasks.filter { it.state == TaskState.QUEUED }
+    val doneTasks = tasks.filter { it.state == TaskState.COMPLETED || it.state == TaskState.ERROR }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("SnapFetch", fontWeight = FontWeight.Bold) },
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("SnapFetch", fontWeight = FontWeight.Bold)
+                        if (incognito) {
+                            Spacer(Modifier.width(8.dp))
+                            AssistChip(onClick = { SettingsStore.setIncognitoMode(context, false) }, label = { Text("Incognito") })
+                        }
+                    }
+                },
                 actions = {
+                    IconButton(onClick = {
+                        val next = !incognito
+                        SettingsStore.setIncognitoMode(context, next)
+                        Toast.makeText(context, if (next) "Incognito ON" else "Incognito OFF", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Icon(
+                            Icons.Rounded.VisibilityOff,
+                            contentDescription = "Incognito",
+                            tint = if (incognito) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     IconButton(onClick = { showSettings = true }) {
                         Icon(Icons.Rounded.Settings, contentDescription = "Settings")
                     }
@@ -85,8 +146,8 @@ fun HomeScreen() {
                     OutlinedTextField(
                         value = urlInput,
                         onValueChange = { urlInput = it },
-                        label = { Text("Paste Video / Audio Link") },
-                        singleLine = true,
+                        label = { Text("Paste Link(s) or Playlist") },
+                        maxLines = 3,
                         shape = RoundedCornerShape(14.dp),
                         trailingIcon = {
                             if (urlInput.isNotEmpty()) {
@@ -113,49 +174,128 @@ fun HomeScreen() {
                     Spacer(Modifier.height(10.dp))
                     Button(
                         onClick = {
-                            val clean = FastExtractor.normalizeUrl(urlInput)
-                            if (clean.contains(".")) activeSheetUrl = clean
+                            val urls = FastExtractor.extractAllUrls(urlInput)
+                            if (urls.isNotEmpty()) triggerFetch(urls)
+                            else if (urlInput.contains(".")) triggerFetch(listOf(FastExtractor.normalizeUrl(urlInput)))
                             else Toast.makeText(context, "Valid link din", Toast.LENGTH_SHORT).show()
                         },
+                        enabled = !loadingPlaylist,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth().height(48.dp)
                     ) {
-                        Icon(Icons.Rounded.Download, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Fetch Formats", fontWeight = FontWeight.SemiBold)
+                        if (loadingPlaylist) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Loading Playlist...")
+                        } else {
+                            Icon(Icons.Rounded.Download, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Fetch / Queue", fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }
 
-            Spacer(Modifier.height(18.dp))
-            Text("Downloads (${tasks.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(14.dp))
 
-            if (tasks.isEmpty()) {
+            TabRow(selectedTabIndex = selectedDlTab) {
+                Tab(selected = selectedDlTab == 0, onClick = { selectedDlTab = 0 }, text = { Text("Running (${runningTasks.size})") })
+                Tab(selected = selectedDlTab == 1, onClick = { selectedDlTab = 1 }, text = { Text("In Queue (${queuedTasks.size})") })
+                Tab(selected = selectedDlTab == 2, onClick = { selectedDlTab = 2 }, text = { Text("Done (${doneTasks.size})") })
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            val displayList = when (selectedDlTab) {
+                0 -> runningTasks
+                1 -> queuedTasks
+                else -> doneTasks
+            }
+
+            if (displayList.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        "No downloads yet.\nShare any link from YouTube / FB / IG!",
+                        when (selectedDlTab) {
+                            0 -> "No active downloads"
+                            1 -> "Queue is empty"
+                            else -> "No completed or failed tasks"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
-                    items(tasks, key = { it.id }) { task ->
-                        DownloadItemCard(task)
+                    itemsIndexed(displayList, key = { _, item -> item.id }) { index, task ->
+                        DownloadItemCard(
+                            task = task,
+                            canMoveUp = selectedDlTab == 1 && index > 0,
+                            canMoveDown = selectedDlTab == 1 && index < displayList.lastIndex
+                        )
                     }
                 }
             }
         }
     }
 
+    duplicatePendingUrl?.let { dupUrl ->
+        AlertDialog(
+            onDismissRequest = { duplicatePendingUrl = null },
+            title = { Text("Already Downloaded") },
+            text = { Text("Already downloaded, download again?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    duplicatePendingUrl = null
+                    activeSheetUrl = dupUrl
+                }) { Text("Download Again") }
+            },
+            dismissButton = {
+                TextButton(onClick = { duplicatePendingUrl = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    playlistPendingUrl?.let { plUrl ->
+        AlertDialog(
+            onDismissRequest = { playlistPendingUrl = null },
+            title = { Text("Playlist Detected") },
+            text = { Text("Puro playlist ekshathe queue-te add korben, naki shudhu ei video-ta?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    playlistPendingUrl = null
+                    loadingPlaylist = true
+                    scope.launch {
+                        val items = runCatching { FastExtractor.extractPlaylistEntries(context, plUrl) }.getOrDefault(emptyList())
+                        loadingPlaylist = false
+                        if (items.isEmpty()) {
+                            activeSheetUrl = plUrl
+                        } else {
+                            val opt = FastExtractor.quickDefaultOption()
+                            items.forEach { entry ->
+                                DownloadEngine.enqueue(context.applicationContext, entry.url, entry.title, "", opt)
+                            }
+                            Toast.makeText(context, "${items.size} playlist items queued!", Toast.LENGTH_SHORT).show()
+                            urlInput = ""
+                        }
+                    }
+                }) { Text("Queue Playlist") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    playlistPendingUrl = null
+                    activeSheetUrl = plUrl
+                }) { Text("Single Video") }
+            }
+        )
+    }
+
     activeSheetUrl?.let { targetUrl ->
         FormatPickerSheet(
             url = targetUrl,
             onDismiss = { activeSheetUrl = null },
-            onStartDownload = { media, opt ->
-                DownloadEngine.enqueue(context.applicationContext, targetUrl, media.title, opt)
-                Toast.makeText(context, "Started: ${opt.label}", Toast.LENGTH_SHORT).show()
+            onStartDownload = { media, opt, trim ->
+                DownloadEngine.enqueue(context.applicationContext, targetUrl, media.title, media.uploader, opt, trim)
+                Toast.makeText(context, "Queued: ${opt.label}", Toast.LENGTH_SHORT).show()
                 activeSheetUrl = null
                 urlInput = ""
             }
@@ -168,7 +308,11 @@ fun HomeScreen() {
 }
 
 @Composable
-fun DownloadItemCard(task: DownloadTaskItem) {
+fun DownloadItemCard(
+    task: DownloadTaskItem,
+    canMoveUp: Boolean = false,
+    canMoveDown: Boolean = false
+) {
     val context = LocalContext.current
     Card(
         shape = RoundedCornerShape(18.dp),
@@ -205,6 +349,16 @@ fun DownloadItemCard(task: DownloadTaskItem) {
                         }
                     }
                     TaskState.QUEUED -> {
+                        if (canMoveUp) {
+                            IconButton(onClick = { DownloadEngine.moveQueueItem(task.id, moveUp = true) }) {
+                                Icon(Icons.Rounded.ArrowUpward, contentDescription = "Move Up")
+                            }
+                        }
+                        if (canMoveDown) {
+                            IconButton(onClick = { DownloadEngine.moveQueueItem(task.id, moveUp = false) }) {
+                                Icon(Icons.Rounded.ArrowDownward, contentDescription = "Move Down")
+                            }
+                        }
                         IconButton(onClick = { DownloadEngine.cancelTask(context, task.id) }) {
                             Icon(Icons.Rounded.Close, contentDescription = "Cancel")
                         }
@@ -239,104 +393,6 @@ fun DownloadItemCard(task: DownloadTaskItem) {
             task.errorMsg?.let { err ->
                 Spacer(Modifier.height(6.dp))
                 Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun SettingsBottomSheet(onDismiss: () -> Unit) {
-    val context = LocalContext.current
-    val currentTheme by SettingsStore.themeMode.collectAsState()
-    val concurrent by SettingsStore.concurrentLimit.collectAsState()
-    var videoFolder by remember { mutableStateOf(StorageHelper.getFolderDisplayName(context, false)) }
-    var audioFolder by remember { mutableStateOf(StorageHelper.getFolderDisplayName(context, true)) }
-    var cacheSize by remember { mutableStateOf(StorageHelper.getCacheSizeMb(context)) }
-
-    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) {
-            StorageHelper.saveFolderUri(context, uri, false)
-            videoFolder = StorageHelper.getFolderDisplayName(context, false)
-        }
-    }
-    val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) {
-            StorageHelper.saveFolderUri(context, uri, true)
-            audioFolder = StorageHelper.getFolderDisplayName(context, true)
-        }
-    }
-
-    ModalBottomSheet(onDismissRequest = onDismiss, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)) {
-        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
-            Text("Settings", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(14.dp))
-
-            Text("App Theme", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(6.dp))
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                AppThemeMode.entries.forEachIndexed { idx, mode ->
-                    SegmentedButton(
-                        selected = currentTheme == mode,
-                        onClick = { SettingsStore.setThemeMode(context, mode) },
-                        shape = SegmentedButtonDefaults.itemShape(idx, AppThemeMode.entries.size)
-                    ) {
-                        Text(
-                            when (mode) {
-                                AppThemeMode.SYSTEM -> "Auto"
-                                AppThemeMode.LIGHT -> "Light"
-                                AppThemeMode.DARK_AMOLED -> "AMOLED"
-                            },
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(16.dp))
-            Text("Storage Folders (Scoped)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(onClick = { videoPicker.launch(null) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) {
-                    Text("Video: $videoFolder", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                OutlinedButton(onClick = { audioPicker.launch(null) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) {
-                    Text("Audio: $audioFolder", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-
-            Spacer(Modifier.height(16.dp))
-            Text("Concurrent Downloads: $concurrent", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(1, 2, 3).forEach { count ->
-                    FilterChip(
-                        selected = concurrent == count,
-                        onClick = { SettingsStore.setConcurrentLimit(context, count) },
-                        label = { Text("$count at once") }
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(16.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(
-                    onClick = {
-                        StorageHelper.clearUnusedCache(context, DownloadEngine.getActiveTempIds())
-                        cacheSize = StorageHelper.getCacheSizeMb(context)
-                        Toast.makeText(context, "Cache cleared!", Toast.LENGTH_SHORT).show()
-                    },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Clear Cache ($cacheSize)")
-                }
-                FilledTonalButton(
-                    onClick = { context.startActivity(Intent(context, YtLoginActivity::class.java)) },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("YT Login (Bot Fix)")
-                }
             }
         }
     }
