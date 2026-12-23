@@ -55,7 +55,7 @@ object DownloadEngine {
     private val pausedIds = Collections.synchronizedSet(mutableSetOf<String>())
     private val cancelledIds = Collections.synchronizedSet(mutableSetOf<String>())
     private val speedRegex = Regex("at\\s+(\\S+/s)")
-    private const val CHUNK_SIZE = 1024L * 1024L // 1 MiB চাঙ্ক (YouTube throttling বাইপাস)
+    private const val CHUNK_SIZE = 1024L * 1024L
 
     fun loadHistory(context: Context) {
         val file = File(context.filesDir, "history.json")
@@ -197,6 +197,11 @@ object DownloadEngine {
         cancelTask(context, taskId)
     }
 
+    fun clearDoneTasks(context: Context) {
+        _tasks.update { list -> list.filterNot { it.state == TaskState.COMPLETED || it.state == TaskState.ERROR } }
+        persistHistory(context)
+    }
+
     @Synchronized
     private fun tryStartNext(context: Context) {
         val limit = SettingsStore.concurrentLimit.value
@@ -213,24 +218,24 @@ object DownloadEngine {
             return
         }
 
-        updateTask(taskId) { it.copy(state = TaskState.DOWNLOADING, status = "Connecting (1.1.1.1)...", errorMsg = null) }
+        updateTask(taskId) { it.copy(state = TaskState.DOWNLOADING, status = "Starting fast...", errorMsg = null) }
 
         scope.launch {
             val tempDir = File(context.cacheDir, "dl_$taskId").apply { mkdirs() }
             try {
                 val opt = task.option
 
-                // Plan A: NewPipe Direct 3-Thread Chunked Download + Local FFmpeg/MediaMuxer Merge + Cover Art
                 var outFile: File? = if (
                     opt.directUrl != null &&
+                    !SettingsStore.preferYtDlpEngine.value &&
                     !SettingsStore.sponsorBlock.value &&
                     !SettingsStore.embedSubtitles.value
                 ) {
                     tryDirectNewPipePipeline(context, taskId, task, tempDir)
                 } else null
 
-                // Plan B: yt-dlp with QuickJS + 4-Strategy Fallback Chain (Never gets stuck on 403)
                 if (outFile == null && !pausedIds.contains(taskId) && !cancelledIds.contains(taskId)) {
+                    updateTask(taskId) { it.copy(status = "Switching to yt-dlp...") }
                     outFile = runYtDlpWithStrategies(context, taskId, task, tempDir)
                 }
 
@@ -287,28 +292,38 @@ object DownloadEngine {
         }
     }
 
+    private fun userAgentForUrl(url: String): String = when {
+        url.contains("c=ANDROID", true) -> "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip"
+        url.contains("c=IOS", true) -> "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"
+        else -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+    }
+
     private suspend fun tryDirectNewPipePipeline(
         context: Context,
         taskId: String,
         task: DownloadTaskItem,
         tempDir: File
-    ): File? {
+    ): File? = coroutineScope {
         val opt = task.option
-        val primaryUrl = opt.directUrl ?: return null
-        val client = DownloaderImpl.clientOrNull() ?: return null
+        val primaryUrl = opt.directUrl ?: return@coroutineScope null
+        val client = DownloaderImpl.clientOrNull() ?: return@coroutineScope null
 
-        val coverJpg = downloadCoverAsJpeg(client, opt.thumbnailUrl, File(tempDir, "cover.jpg"))
+        val coverFuture = async(Dispatchers.IO) {
+            downloadCoverAsJpeg(client, opt.thumbnailUrl, File(tempDir, "cover.jpg"))
+        }
+
         val baseName = buildFormattedFilename(task.title, task.uploader, opt.isAudioOnly)
         val outExt = opt.ext.lowercase()
-        val finalFile = File(tempDir, "$baseName.$outExt")
+        val finalExt = if (opt.isAudioOnly && outExt == "opus") "ogg" else outExt
+        val finalFile = File(tempDir, "$baseName.$finalExt")
 
-        // ১) Audio Only Direct Pipeline
         if (opt.isAudioOnly) {
             val rawAudio = File(tempDir, "raw_audio.bin")
-            val ok = downloadChunked(context, taskId, task.title, client, primaryUrl, opt.directAudioBytes, rawAudio, 0f, 0.85f)
-            if (!ok) return null
+            val ok = downloadFastChunked(context, taskId, task.title, client, primaryUrl, opt.directAudioBytes, rawAudio, 0f, 0.85f)
+            if (!ok) return@coroutineScope null
 
-            updateTask(taskId) { it.copy(status = "Embedding Cover & Metadata...", progress = 0.92f) }
+            val coverJpg = coverFuture.await()
+            updateTask(taskId) { it.copy(status = "Converting & adding cover...", progress = 0.92f) }
             val trimArgs = buildFfmpegTrimArgs(task.trimRange)
 
             val ffmpegOk = when (outExt) {
@@ -329,64 +344,59 @@ object DownloadEngine {
                     listOf("-c:a", "copy", "-movflags", "+faststart")
                 )
                 else -> {
-                    if (trimArgs.isNotEmpty()) {
-                        runLocalFfmpeg(context, listOf("-y") + trimArgs + listOf("-i", rawAudio.absolutePath, "-c:a", "copy", finalFile.absolutePath))
-                    } else {
-                        rawAudio.copyTo(finalFile, overwrite = true)
-                        true
-                    }
+                    val meta = listOf("-metadata", "title=${task.title}", "-metadata", "artist=${task.uploader.ifBlank { "Unknown" }}")
+                    runLocalFfmpeg(context, listOf("-y") + trimArgs + listOf("-i", rawAudio.absolutePath, "-vn", "-c:a", "copy") + meta + listOf(finalFile.absolutePath))
                 }
             }
-            return if (ffmpegOk && finalFile.exists() && finalFile.length() > 4096L) finalFile else null
+            return@coroutineScope if (ffmpegOk && finalFile.exists() && finalFile.length() > 4096L) finalFile else null
         }
 
-        // ২) Muxed Video (একই ফাইলে ভিডিও+অডিও)
         if (opt.isMuxed || opt.directAudioUrl == null) {
             val rawVideo = File(tempDir, "raw_muxed.mp4")
-            val ok = downloadChunked(context, taskId, task.title, client, primaryUrl, opt.directVideoBytes, rawVideo, 0f, 0.90f)
-            if (!ok) return null
+            val ok = downloadFastChunked(context, taskId, task.title, client, primaryUrl, opt.directVideoBytes, rawVideo, 0f, 0.90f)
+            if (!ok) return@coroutineScope null
 
-            updateTask(taskId) { it.copy(status = "Embedding Cover & Metadata...", progress = 0.95f) }
+            val coverJpg = coverFuture.await()
             val trimArgs = buildFfmpegTrimArgs(task.trimRange)
             if (coverJpg != null || trimArgs.isNotEmpty()) {
+                updateTask(taskId) { it.copy(status = "Adding cover & metadata...", progress = 0.95f) }
                 val mergedOk = mergeVideoWithFfmpeg(context, rawVideo, null, coverJpg, finalFile, task, trimArgs)
-                if (mergedOk && finalFile.exists()) return finalFile
+                if (mergedOk && finalFile.exists()) return@coroutineScope finalFile
             }
             rawVideo.renameTo(finalFile)
-            return if (finalFile.exists()) finalFile else null
+            return@coroutineScope if (finalFile.exists()) finalFile else null
         }
 
-        // ৩) High-Res DASH Video + Audio Parallel Download -> Local Merge + Cover Art!
         val rawVideo = File(tempDir, "raw_video.bin")
         val rawAudio = File(tempDir, "raw_audio.bin")
 
-        val okVideo = downloadChunked(context, taskId, task.title, client, primaryUrl, opt.directVideoBytes, rawVideo, 0f, 0.72f)
-        if (!okVideo) return null
+        val okVideo = downloadFastChunked(context, taskId, task.title, client, primaryUrl, opt.directVideoBytes, rawVideo, 0f, 0.72f)
+        if (!okVideo) return@coroutineScope null
 
-        val okAudio = downloadChunked(context, taskId, task.title, client, opt.directAudioUrl, opt.directAudioBytes, rawAudio, 0.72f, 0.88f)
-        if (!okAudio) return null
+        val okAudio = downloadFastChunked(context, taskId, task.title, client, opt.directAudioUrl, opt.directAudioBytes, rawAudio, 0.72f, 0.88f)
+        if (!okAudio) return@coroutineScope null
 
+        val coverJpg = coverFuture.await()
         updateTask(taskId) { it.copy(status = "Merging & embedding cover...", progress = 0.93f) }
         DownloadService.updateProgressNotification(context, taskId, task.title, -1, "Merging & embedding cover...")
 
         val trimArgs = buildFfmpegTrimArgs(task.trimRange)
         val mergedByFfmpeg = mergeVideoWithFfmpeg(context, rawVideo, rawAudio, coverJpg, finalFile, task, trimArgs)
         if (mergedByFfmpeg && finalFile.exists() && finalFile.length() > 10_000L) {
-            return finalFile
+            return@coroutineScope finalFile
         }
 
-        // Backup Native Android MediaMuxer (যদি কখনো FFmpeg সাব-প্রসেস না চলে)
         val isWebm = outExt == "webm"
         if (outExt == "mp4" || isWebm) {
             val muxOk = muxWithMediaMuxer(rawVideo, rawAudio, finalFile, isWebm)
             if (muxOk && finalFile.exists() && finalFile.length() > 10_000L) {
-                return finalFile
+                return@coroutineScope finalFile
             }
         }
-        return null
+        null
     }
 
-    private suspend fun downloadChunked(
+    private suspend fun downloadFastChunked(
         context: Context,
         taskId: String,
         title: String,
@@ -397,34 +407,78 @@ object DownloadEngine {
         progStart: Float,
         progEnd: Float
     ): Boolean {
+        val ua = userAgentForUrl(url)
         return try {
+            val firstReq = okhttp3.Request.Builder()
+                .url(url)
+                .addHeader("Range", "bytes=0-${CHUNK_SIZE - 1}")
+                .addHeader("User-Agent", ua)
+                .build()
+
+            var firstBytes: ByteArray? = null
             var totalBytes = knownSize
-            if (totalBytes <= 0L) {
-                val headReq = okhttp3.Request.Builder()
-                    .url(url)
-                    .head()
-                    .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0")
-                    .build()
-                runCatching {
-                    client.newCall(headReq).execute().use { r ->
-                        if (r.code == 403) return false
-                        totalBytes = r.header("Content-Length")?.toLongOrNull() ?: -1L
+            var gotFullStream = false
+
+            client.newCall(firstReq).execute().use { res ->
+                if (!res.isSuccessful) return false
+                val body = res.body ?: return false
+
+                if (res.code == 200) {
+                    gotFullStream = true
+                    val streamTotal = if (body.contentLength() > 0) body.contentLength() else knownSize
+                    var downloaded = 0L
+                    var lastUi = 0L
+                    val startMs = System.currentTimeMillis()
+                    body.byteStream().use { inp ->
+                        FileOutputStream(destFile).use { out ->
+                            val buf = ByteArray(32 * 1024)
+                            var read: Int
+                            while (inp.read(buf).also { read = it } != -1) {
+                                if (pausedIds.contains(taskId) || cancelledIds.contains(taskId)) return false
+                                out.write(buf, 0, read)
+                                downloaded += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastUi > 350) {
+                                    lastUi = now
+                                    val sec = ((now - startMs) / 1000.0).coerceAtLeast(0.1)
+                                    val speedStr = String.format("%.1f MB/s", (downloaded / (1024.0 * 1024.0)) / sec)
+                                    val frac = if (streamTotal > 0) (downloaded.toFloat() / streamTotal).coerceIn(0f, 1f) else 0.5f
+                                    val overall = progStart + frac * (progEnd - progStart)
+                                    val pct = (overall * 100).toInt().coerceIn(0, 100)
+                                    val msg = "$pct% • $speedStr"
+                                    updateTask(taskId) {
+                                        if (it.state == TaskState.DOWNLOADING) it.copy(progress = overall, speedText = speedStr, status = msg) else it
+                                    }
+                                    DownloadService.updateProgressNotification(context, taskId, title, pct, msg)
+                                }
+                            }
+                        }
                     }
+                } else {
+                    val crTotal = res.header("Content-Range")?.substringAfter("/")?.toLongOrNull() ?: -1L
+                    if (crTotal > 0) totalBytes = crTotal
+                    firstBytes = body.bytes()
                 }
             }
 
-            // ছোট ফাইল বা সাইজ না জানা থাকলে সিঙ্গেল স্ট্রিম, বড় ফাইলে ৩-থ্রেড 1 MiB চাঙ্ক
-            if (totalBytes <= CHUNK_SIZE) {
-                return downloadSingleStream(context, taskId, title, client, url, totalBytes, destFile, progStart, progEnd)
+            if (gotFullStream) {
+                return destFile.exists() && destFile.length() > 4096L
+            }
+
+            val chunk0 = firstBytes ?: return false
+            if (totalBytes <= chunk0.size) {
+                destFile.writeBytes(chunk0)
+                return destFile.length() > 1024L
             }
 
             val totalChunks = ((totalBytes + CHUNK_SIZE - 1) / CHUNK_SIZE).toInt()
-            var downloaded = 0L
+            var downloaded = chunk0.size.toLong()
             val startMs = System.currentTimeMillis()
             var lastUiMs = 0L
 
             BufferedOutputStream(FileOutputStream(destFile), 64 * 1024).use { out ->
-                var idx = 0
+                out.write(chunk0)
+                var idx = 1
                 while (idx < totalChunks) {
                     if (pausedIds.contains(taskId) || cancelledIds.contains(taskId)) return false
                     val batchEnd = minOf(idx + 3, totalChunks)
@@ -433,7 +487,7 @@ object DownloadEngine {
                             async(Dispatchers.IO) {
                                 val start = cIdx * CHUNK_SIZE
                                 val end = minOf(start + CHUNK_SIZE - 1, totalBytes - 1)
-                                fetchRangeBytes(client, url, start, end)
+                                fetchRangeBytes(client, url, ua, start, end)
                             }
                         }.awaitAll()
                     }
@@ -445,7 +499,7 @@ object DownloadEngine {
                     idx = batchEnd
 
                     val now = System.currentTimeMillis()
-                    if (now - lastUiMs > 250 || idx == totalChunks) {
+                    if (now - lastUiMs > 350 || idx == totalChunks) {
                         lastUiMs = now
                         val sec = ((now - startMs) / 1000.0).coerceAtLeast(0.1)
                         val speedStr = String.format("%.1f MB/s", (downloaded / (1024.0 * 1024.0)) / sec)
@@ -466,74 +520,21 @@ object DownloadEngine {
         }
     }
 
-    private fun fetchRangeBytes(client: okhttp3.OkHttpClient, url: String, start: Long, end: Long): ByteArray? {
+    private fun fetchRangeBytes(client: okhttp3.OkHttpClient, url: String, ua: String, start: Long, end: Long): ByteArray? {
         repeat(2) {
             val req = okhttp3.Request.Builder()
                 .url(url)
                 .addHeader("Range", "bytes=$start-$end")
-                .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0")
+                .addHeader("User-Agent", ua)
                 .build()
             try {
                 client.newCall(req).execute().use { res ->
-                    if (res.code == 206 || res.code == 200) {
-                        return res.body?.bytes()
-                    }
+                    if (res.code == 206 || res.code == 200) return res.body?.bytes()
                     if (res.code == 403) return null
                 }
             } catch (_: Exception) {}
         }
         return null
-    }
-
-    private fun downloadSingleStream(
-        context: Context,
-        taskId: String,
-        title: String,
-        client: okhttp3.OkHttpClient,
-        url: String,
-        knownSize: Long,
-        destFile: File,
-        progStart: Float,
-        progEnd: Float
-    ): Boolean {
-        val req = okhttp3.Request.Builder()
-            .url(url)
-            .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0")
-            .build()
-        client.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) return false
-            val body = res.body ?: return false
-            val total = if (body.contentLength() > 0) body.contentLength() else knownSize
-            var downloaded = 0L
-            var lastUi = 0L
-            val startMs = System.currentTimeMillis()
-            body.byteStream().use { inp ->
-                FileOutputStream(destFile).use { out ->
-                    val buf = ByteArray(16 * 1024)
-                    var read: Int
-                    while (inp.read(buf).also { read = it } != -1) {
-                        if (pausedIds.contains(taskId) || cancelledIds.contains(taskId)) return false
-                        out.write(buf, 0, read)
-                        downloaded += read
-                        val now = System.currentTimeMillis()
-                        if (now - lastUi > 300) {
-                            lastUi = now
-                            val sec = ((now - startMs) / 1000.0).coerceAtLeast(0.1)
-                            val speedStr = String.format("%.1f MB/s", (downloaded / (1024.0 * 1024.0)) / sec)
-                            val frac = if (total > 0) (downloaded.toFloat() / total).coerceIn(0f, 1f) else 0.5f
-                            val overall = progStart + frac * (progEnd - progStart)
-                            val pct = (overall * 100).toInt().coerceIn(0, 100)
-                            val msg = "$pct% • $speedStr"
-                            updateTask(taskId) {
-                                if (it.state == TaskState.DOWNLOADING) it.copy(progress = overall, speedText = speedStr, status = msg) else it
-                            }
-                            DownloadService.updateProgressNotification(context, taskId, title, pct, msg)
-                        }
-                    }
-                }
-            }
-        }
-        return destFile.exists() && destFile.length() > 4096L
     }
 
     private fun downloadCoverAsJpeg(client: okhttp3.OkHttpClient, thumbUrl: String, destJpg: File): File? {
@@ -602,7 +603,6 @@ object DownloadEngine {
             }
         }
 
-        // ১ম চেষ্টা: Cover Art সহ মার্জ (MP4/MKV)
         if (coverJpg != null && !isWebm) {
             val coverArgs = if (isMkv) {
                 val mapAudio = if (audioFile != null) listOf("-map", "0:v:0", "-map", "1:a:0") else listOf("-map", "0")
@@ -628,7 +628,6 @@ object DownloadEngine {
             }
         }
 
-        // ২য় চেষ্টা: Cover Art ছাড়া ক্লিন মার্জ
         val plainMaps = if (audioFile != null) listOf("-map", "0:v:0", "-map", "1:a:0") else listOf("-map", "0")
         val plainArgs = inputArgs + plainMaps + listOf("-c", "copy") + metaArgs + listOf(outFile.absolutePath)
         return runLocalFfmpeg(context, plainArgs)
@@ -719,7 +718,6 @@ object DownloadEngine {
         }
     }
 
-    /** Plan B: yt-dlp with QuickJS (libqjs.so) + 4-Strategy Fallback Chain */
     private fun runYtDlpWithStrategies(
         context: Context,
         taskId: String,
@@ -734,7 +732,7 @@ object DownloadEngine {
             listOf<String?>(null)
         } else {
             listOf(
-                null, // Default yt-dlp clients (সবচেয়ে স্থিতিশীল)
+                null,
                 "youtube:player_client=tv_simply,web_embedded",
                 "youtube:player_client=mweb,default,-android_sdkless",
                 "FORMAT_18_NUCLEAR"
@@ -742,6 +740,7 @@ object DownloadEngine {
         }
 
         var lastError: Exception? = null
+        var lastUiMs = 0L
         for ((idx, strategy) in strategies.withIndex()) {
             if (pausedIds.contains(taskId) || cancelledIds.contains(taskId)) return null
             if (idx > 0) {
@@ -760,6 +759,9 @@ object DownloadEngine {
                     addOption("--no-playlist")
                     addOption("--newline")
                     addOption("--continue")
+                    addOption("--force-ipv4")
+                    addOption("--no-check-certificates")
+                    addOption("--socket-timeout", "15")
                     addOption("--concurrent-fragments", "6")
                     if (qjs.exists()) addOption("--js-runtimes", "quickjs:${qjs.absolutePath}")
                     if (SettingsStore.trimFilenames.value) addOption("--trim-filenames", "180")
@@ -798,6 +800,9 @@ object DownloadEngine {
                             addOption("--audio-format", opt.ext.lowercase())
                             if (opt.ext == "MP3") addOption("--audio-quality", "${opt.audioBitrateKbps}K")
                             else addOption("--audio-quality", "0")
+                        } else if (opt.ext == "OPUS" || opt.ext == "OGG") {
+                            addOption("-x")
+                            addOption("--audio-format", "vorbis")
                         }
                     } else if (strategy != "FORMAT_18_NUCLEAR") {
                         val mergeExt = when {
@@ -811,14 +816,19 @@ object DownloadEngine {
 
                 YoutubeDL.getInstance().execute(request, taskId) { progress, _, line ->
                     if (pausedIds.contains(taskId) || cancelledIds.contains(taskId)) return@execute
+                    val now = System.currentTimeMillis()
+                    if (progress < 0f && now - lastUiMs < 350) return@execute
+                    lastUiMs = now
+
                     val speed = speedRegex.find(line)?.groupValues?.get(1).orEmpty()
-                    val isMerging = line.contains("[Merger]") || line.contains("[ffmpeg]") ||
-                        line.contains("[ExtractAudio]") || line.contains("[EmbedThumbnail]")
                     val pctInt = progress.toInt().coerceIn(0, 100)
                     val statusMsg = when {
-                        isMerging -> "Merging & embedding..."
+                        line.contains("[Merger]") || line.contains("[ffmpeg]") || line.contains("[EmbedThumbnail]") -> "Merging & embedding..."
+                        line.contains("[ExtractAudio]") -> "Converting audio..."
+                        line.contains("[youtube]") -> "Fetching stream..."
+                        line.contains("[info]") -> "Resolving format..."
                         progress >= 0f -> if (speed.isNotEmpty()) "$pctInt% • $speed" else "$pctInt%"
-                        else -> "Starting..."
+                        else -> "Preparing..."
                     }
                     updateTask(taskId) {
                         if (it.state == TaskState.DOWNLOADING) {
@@ -831,7 +841,7 @@ object DownloadEngine {
                     }
                     DownloadService.updateProgressNotification(
                         context, taskId, task.title,
-                        if (isMerging || progress < 0f) -1 else pctInt,
+                        if (progress < 0f) -1 else pctInt,
                         statusMsg
                     )
                 }
