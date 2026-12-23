@@ -111,6 +111,7 @@ object FastExtractor {
     }
 
     suspend fun extractPlaylistEntries(context: Context, url: String): List<PlaylistEntryItem> = withContext(Dispatchers.IO) {
+        App.repairYtDlpIfCorrupt(context)
         val entries = mutableListOf<PlaylistEntryItem>()
         val req = YoutubeDLRequest(url).apply {
             addOption("--flat-playlist")
@@ -146,10 +147,10 @@ object FastExtractor {
             try {
                 extractWithNewPipe(url)
             } catch (_: Exception) {
-                extractWithYtDlp(context, url)
+                extractWithYtDlpSafe(context, url)
             }
         } else {
-            extractWithYtDlp(context, url)
+            extractWithYtDlpSafe(context, url)
         }
 
         synchronized(memoryCache) { memoryCache[key] = result }
@@ -235,7 +236,6 @@ object FastExtractor {
             }
         }
 
-        // Cover Art সাপোর্টসহ MP3 ও M4A সবার উপরে
         val audios = mutableListOf<MediaFormatOption>()
         val baseAudio = bestM4aAudio ?: bestOpusAudio
         val baseAudioBytes = baseAudio?.itagItem?.contentLength ?: -1L
@@ -302,7 +302,21 @@ object FastExtractor {
         )
     }
 
+    private fun extractWithYtDlpSafe(context: Context, url: String): ExtractedMedia {
+        return try {
+            extractWithYtDlp(context, url)
+        } catch (e: Exception) {
+            val msg = e.message.orEmpty()
+            if (msg.contains("zlib", true) || msg.contains("truncated", true) || msg.contains("zip", true)) {
+                File(context.noBackupFilesDir, "youtubedl-android/yt-dlp").deleteRecursively()
+                runCatching { YoutubeDL.getInstance().init(context) }
+                extractWithYtDlp(context, url)
+            } else throw e
+        }
+    }
+
     private fun extractWithYtDlp(context: Context, url: String): ExtractedMedia {
+        App.repairYtDlpIfCorrupt(context)
         val req = YoutubeDLRequest(url).apply {
             addOption("--no-playlist")
             val qjs = File(context.applicationInfo.nativeLibraryDir, "libqjs.so")
