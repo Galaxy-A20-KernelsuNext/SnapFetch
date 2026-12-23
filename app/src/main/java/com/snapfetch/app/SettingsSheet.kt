@@ -1,5 +1,7 @@
 package com.snapfetch.app
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -13,9 +15,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -48,40 +52,23 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
     var audioFolder by remember { mutableStateOf(StorageHelper.getFolderDisplayName(context, true)) }
     var cacheSize by remember { mutableStateOf(StorageHelper.getCacheSizeMb(context)) }
     var updatingYtDlp by remember { mutableStateOf(false) }
-    var ytDlpVer by remember {
-        mutableStateOf(runCatching { YoutubeDL.getInstance().version(context) }.getOrNull() ?: "Built-in")
-    }
+    var ytDlpVer by remember { mutableStateOf(runCatching { YoutubeDL.getInstance().version(context) }.getOrNull() ?: "Built-in") }
     var checkingAppUpdate by remember { mutableStateOf(false) }
     var pendingAppRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
     var appDownloadPct by remember { mutableIntStateOf(-1) }
+    var showLogsDialog by remember { mutableStateOf(false) }
 
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) {
-            StorageHelper.saveFolderUri(context, uri, false)
-            videoFolder = StorageHelper.getFolderDisplayName(context, false)
-        }
+        if (uri != null) { StorageHelper.saveFolderUri(context, uri, false); videoFolder = StorageHelper.getFolderDisplayName(context, false) }
     }
     val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) {
-            StorageHelper.saveFolderUri(context, uri, true)
-            audioFolder = StorageHelper.getFolderDisplayName(context, true)
-        }
+        if (uri != null) { StorageHelper.saveFolderUri(context, uri, true); audioFolder = StorageHelper.getFolderDisplayName(context, true) }
     }
 
     ModalBottomSheet(onDismissRequest = onDismiss, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 32.dp)
-        ) {
+        Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 32.dp)) {
             Text("Settings", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-            Text(
-                "SnapFetch v${AppUpdater.currentVersion(context)}  •  yt-dlp: $ytDlpVer",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Text("SnapFetch v${AppUpdater.currentVersion(context)}  •  yt-dlp: $ytDlpVer", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(14.dp))
 
             Text("App Theme", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
@@ -93,14 +80,7 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
                         onClick = { SettingsStore.setThemeMode(context, mode) },
                         shape = SegmentedButtonDefaults.itemShape(idx, AppThemeMode.entries.size)
                     ) {
-                        Text(
-                            when (mode) {
-                                AppThemeMode.SYSTEM -> "Auto"
-                                AppThemeMode.LIGHT -> "Light"
-                                AppThemeMode.DARK_AMOLED -> "AMOLED"
-                            },
-                            maxLines = 1
-                        )
+                        Text(when (mode) { AppThemeMode.SYSTEM -> "Auto"; AppThemeMode.LIGHT -> "Light"; AppThemeMode.DARK_AMOLED -> "AMOLED" }, maxLines = 1)
                     }
                 }
             }
@@ -109,11 +89,7 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
             Text("Concurrent Downloads: $concurrent", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(1, 2, 3).forEach { count ->
-                    FilterChip(
-                        selected = concurrent == count,
-                        onClick = { SettingsStore.setConcurrentLimit(context, count) },
-                        label = { Text("$count at once") }
-                    )
+                    FilterChip(selected = concurrent == count, onClick = { SettingsStore.setConcurrentLimit(context, count) }, label = { Text("$count at once") })
                 }
             }
 
@@ -129,27 +105,9 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
                 }
             }
             Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
-                value = videoTplInput,
-                onValueChange = {
-                    videoTplInput = it
-                    SettingsStore.setVideoTemplate(context, it)
-                },
-                label = { Text("Filename Template [Video]") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
+            OutlinedTextField(value = videoTplInput, onValueChange = { videoTplInput = it; SettingsStore.setVideoTemplate(context, it) }, label = { Text("Filename Template [Video]") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(6.dp))
-            OutlinedTextField(
-                value = audioTplInput,
-                onValueChange = {
-                    audioTplInput = it
-                    SettingsStore.setAudioTemplate(context, it)
-                },
-                label = { Text("Filename Template [Audio]") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
+            OutlinedTextField(value = audioTplInput, onValueChange = { audioTplInput = it; SettingsStore.setAudioTemplate(context, it) }, label = { Text("Filename Template [Audio]") }, singleLine = true, modifier = Modifier.fillMaxWidth())
 
             SettingSwitchRow("Trim Filenames", trimNames) { SettingsStore.setTrimFilenames(context, it) }
             SettingSwitchRow("Clean / Restrict Filenames", restrictNames) { SettingsStore.setRestrictFilenames(context, it) }
@@ -162,25 +120,16 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
                     audioFolder = StorageHelper.getFolderDisplayName(context, true)
                     Toast.makeText(context, "Folder & filename reset to default", Toast.LENGTH_SHORT).show()
                 },
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Reset Folder Preferences")
-            }
+                shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()
+            ) { Text("Reset Folder Preferences") }
 
-            Spacer(Modifier.height(14.dp))
-            HorizontalDivider()
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(14.dp)); HorizontalDivider(); Spacer(Modifier.height(10.dp))
 
             SettingSwitchRow("Quick Download Mode", quickMode) { SettingsStore.setQuickDownloadMode(context, it) }
             if (quickMode) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(1080, 720, 480, 360).forEach { h ->
-                        FilterChip(
-                            selected = quickHeight == h,
-                            onClick = { SettingsStore.setQuickVideoHeight(context, h) },
-                            label = { Text("${h}p") }
-                        )
+                        FilterChip(selected = quickHeight == h, onClick = { SettingsStore.setQuickVideoHeight(context, h) }, label = { Text("${h}p") })
                     }
                 }
             }
@@ -188,9 +137,7 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
             SettingSwitchRow("SponsorBlock (Skip Sponsors)", sponsorBlock) { SettingsStore.setSponsorBlock(context, it) }
             SettingSwitchRow("Embed Subtitles (EN / BN)", embedSubs) { SettingsStore.setEmbedSubtitles(context, it) }
 
-            Spacer(Modifier.height(10.dp))
-            HorizontalDivider()
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(10.dp)); HorizontalDivider(); Spacer(Modifier.height(10.dp))
 
             Text("Engine & Updates", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             SettingSwitchRow("Auto-update yt-dlp (Every 3 days)", autoUpdateYtDlp) { SettingsStore.setAutoUpdateYtDlp(context, it) }
@@ -208,20 +155,13 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
                                 SettingsStore.markYtDlpUpdated(context)
                                 ytDlpVer = runCatching { YoutubeDL.getInstance().version(context) }.getOrNull() ?: ytDlpVer
                                 "yt-dlp: $st ($ytDlpVer)"
-                            } catch (e: Exception) {
-                                "Update failed: ${e.message?.take(40)}"
-                            }
-                            withContext(Dispatchers.Main) {
-                                updatingYtDlp = false
-                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                            }
+                            } catch (e: Exception) { "Update failed: ${e.message?.take(40)}" }
+                            withContext(Dispatchers.Main) { updatingYtDlp = false; Toast.makeText(context, msg, Toast.LENGTH_LONG).show() }
                         }
                     },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text(if (updatingYtDlp) "Updating..." else "Update yt-dlp")
-                }
+                    modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)
+                ) { Text(if (updatingYtDlp) "Updating..." else "Update yt-dlp") }
+
                 OutlinedButton(
                     onClick = {
                         if (checkingAppUpdate) return@OutlinedButton
@@ -229,18 +169,12 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
                         scope.launch {
                             val release = AppUpdater.checkLatestRelease(context)
                             checkingAppUpdate = false
-                            if (release != null) {
-                                pendingAppRelease = release
-                            } else {
-                                Toast.makeText(context, "App is up to date ✓", Toast.LENGTH_SHORT).show()
-                            }
+                            if (release != null) pendingAppRelease = release
+                            else Toast.makeText(context, "App is up to date ✓", Toast.LENGTH_SHORT).show()
                         }
                     },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text(if (checkingAppUpdate) "Checking..." else "App Update")
-                }
+                    modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)
+                ) { Text(if (checkingAppUpdate) "Checking..." else "App Update") }
             }
 
             Spacer(Modifier.height(8.dp))
@@ -251,20 +185,36 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
                         cacheSize = StorageHelper.getCacheSizeMb(context)
                         Toast.makeText(context, "Temp cache cleared!", Toast.LENGTH_SHORT).show()
                     },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Clear Temp ($cacheSize)")
-                }
+                    modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)
+                ) { Text("Clear Temp ($cacheSize)") }
+
                 OutlinedButton(
                     onClick = { context.startActivity(Intent(context, YtLoginActivity::class.java)) },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("YT Login (Bot Fix)")
-                }
+                    modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)
+                ) { Text("YT Login") }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(onClick = { showLogsDialog = true }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                Text("Inspect Logs (Speed & Error Check)")
             }
         }
+    }
+
+    if (showLogsDialog) {
+        val logText = remember(showLogsDialog) { DebugLog.dump() }
+        AlertDialog(
+            onDismissRequest = { showLogsDialog = false },
+            title = { Text("Inspect Diagnostic Logs") },
+            text = { Box(modifier = Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) { Text(logText, fontFamily = FontFamily.Monospace, fontSize = 11.sp) } },
+            confirmButton = {
+                TextButton(onClick = {
+                    context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("SnapFetch Logs", logText))
+                    Toast.makeText(context, "Logs copied!", Toast.LENGTH_SHORT).show()
+                }) { Text("Copy") }
+            },
+            dismissButton = { TextButton(onClick = { DebugLog.clear(); showLogsDialog = false }) { Text("Clear & Close") } }
+        )
     }
 
     pendingAppRelease?.let { rel ->
@@ -282,36 +232,23 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
                 }
             },
             confirmButton = {
-                TextButton(
-                    enabled = appDownloadPct < 0,
-                    onClick = {
-                        appDownloadPct = 0
-                        scope.launch {
-                            val ok = AppUpdater.downloadAndInstallApk(context, rel.downloadUrl) { pct ->
-                                appDownloadPct = pct
-                            }
-                            appDownloadPct = -1
-                            pendingAppRelease = null
-                            if (!ok) Toast.makeText(context, "Update download failed", Toast.LENGTH_SHORT).show()
-                        }
+                TextButton(enabled = appDownloadPct < 0, onClick = {
+                    appDownloadPct = 0
+                    scope.launch {
+                        val ok = AppUpdater.downloadAndInstallApk(context, rel.downloadUrl) { pct -> appDownloadPct = pct }
+                        appDownloadPct = -1; pendingAppRelease = null
+                        if (!ok) Toast.makeText(context, "Update download failed", Toast.LENGTH_SHORT).show()
                     }
-                ) { Text("Update Now") }
+                }) { Text("Update Now") }
             },
-            dismissButton = {
-                if (appDownloadPct < 0) {
-                    TextButton(onClick = { pendingAppRelease = null }) { Text("Later") }
-                }
-            }
+            dismissButton = { if (appDownloadPct < 0) TextButton(onClick = { pendingAppRelease = null }) { Text("Later") } }
         )
     }
 }
 
 @Composable
 private fun SettingSwitchRow(title: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
+    Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
