@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.widget.Toast
 import androidx.documentfile.provider.DocumentFile
 import java.io.File
 
@@ -35,42 +36,40 @@ object StorageHelper {
     fun getFolderDisplayName(context: Context, isAudio: Boolean): String {
         val uri = getFolderUri(context, isAudio)
             ?: return if (isAudio) "Music/SnapFetch" else "Movies/SnapFetch"
-        return DocumentFile.fromTreeUri(context, uri)?.name ?: "Selected Folder"
+        return DocumentFile.fromTreeUri(context, uri)?.name ?: "Custom Folder"
     }
 
-    fun moveTempToTarget(context: Context, tempFile: File, isAudio: Boolean): Boolean {
-        val ext = tempFile.extension.lowercase()
-        val mime = when (ext) {
-            "mp3" -> "audio/mpeg"
-            "m4a" -> "audio/mp4"
-            "opus", "ogg" -> "audio/ogg"
-            "flac" -> "audio/flac"
-            "webm" -> if (isAudio) "audio/webm" else "video/webm"
-            "mkv" -> "video/x-matroska"
-            else -> if (isAudio) "audio/*" else "video/mp4"
-        }
+    fun getMime(ext: String, isAudio: Boolean): String = when (ext.lowercase()) {
+        "mp3" -> "audio/mpeg"
+        "m4a" -> "audio/mp4"
+        "opus", "ogg" -> "audio/ogg"
+        "flac" -> "audio/flac"
+        "webm" -> if (isAudio) "audio/webm" else "video/webm"
+        "mkv" -> "video/x-matroska"
+        else -> if (isAudio) "audio/*" else "video/mp4"
+    }
 
+    fun moveTempToTarget(context: Context, tempFile: File, isAudio: Boolean): Uri? {
+        val mime = getMime(tempFile.extension, isAudio)
         val customUri = getFolderUri(context, isAudio)
         return try {
             if (customUri != null) {
-                val tree = DocumentFile.fromTreeUri(context, customUri) ?: return false
-                val target = tree.createFile(mime, tempFile.nameWithoutExtension) ?: return false
+                val tree = DocumentFile.fromTreeUri(context, customUri) ?: return null
+                val target = tree.createFile(mime, tempFile.nameWithoutExtension) ?: return null
                 context.contentResolver.openOutputStream(target.uri)?.use { out ->
                     tempFile.inputStream().use { inp -> inp.copyTo(out) }
                 }
-                true
+                target.uri
             } else {
                 saveToMediaStore(context, tempFile, mime, isAudio)
             }
         } catch (e: Exception) {
             e.printStackTrace()
-            false
-        } finally {
-            tempFile.delete()
+            null
         }
     }
 
-    private fun saveToMediaStore(context: Context, file: File, mime: String, isAudio: Boolean): Boolean {
+    private fun saveToMediaStore(context: Context, file: File, mime: String, isAudio: Boolean): Uri? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val collection = if (isAudio) {
                 MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -85,21 +84,50 @@ object StorageHelper {
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val resolver = context.contentResolver
-            val itemUri = resolver.insert(collection, values) ?: return false
+            val itemUri = resolver.insert(collection, values) ?: return null
             resolver.openOutputStream(itemUri)?.use { out ->
                 file.inputStream().use { inp -> inp.copyTo(out) }
             }
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
             resolver.update(itemUri, values, null, null)
-            return true
+            return itemUri
         } else {
-            val dir = context.getExternalFilesDir(
+            val dir = Environment.getExternalStoragePublicDirectory(
                 if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
-            ) ?: return false
-            dir.mkdirs()
-            file.copyTo(File(dir, file.name), overwrite = true)
-            return true
+            )
+            val targetDir = File(dir, "SnapFetch").apply { mkdirs() }
+            val dest = File(targetDir, file.name)
+            file.copyTo(dest, overwrite = true)
+            return Uri.fromFile(dest)
+        }
+    }
+
+    fun openMedia(context: Context, uri: Uri?, mime: String) {
+        if (uri == null) {
+            Toast.makeText(context, "File not available", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(Intent.createChooser(intent, "Play with"))
+        } catch (e: Exception) {
+            Toast.makeText(context, "No player found", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun getCacheSizeMb(context: Context): String {
+        val bytes = context.cacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        return String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+    }
+
+    fun clearUnusedCache(context: Context, activeTaskIds: Set<String>) {
+        context.cacheDir.listFiles()?.forEach { f ->
+            val keep = activeTaskIds.any { f.name == "dl_$it" }
+            if (!keep) f.deleteRecursively()
         }
     }
 }
