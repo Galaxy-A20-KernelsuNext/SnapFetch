@@ -147,10 +147,10 @@ object FastExtractor {
             try {
                 extractWithNewPipe(url)
             } catch (_: Exception) {
-                extractWithYtDlpSafe(context, url)
+                extractWithYtDlpSafe(context, url, isYt = true)
             }
         } else {
-            extractWithYtDlpSafe(context, url)
+            extractWithYtDlpSafe(context, url, isYt = isYouTube(url))
         }
 
         synchronized(memoryCache) { memoryCache[key] = result }
@@ -316,28 +316,31 @@ object FastExtractor {
         )
     }
 
-    private fun extractWithYtDlpSafe(context: Context, url: String): ExtractedMedia {
+    private fun extractWithYtDlpSafe(context: Context, url: String, isYt: Boolean): ExtractedMedia {
         return try {
-            extractWithYtDlp(context, url)
+            extractWithYtDlp(context, url, isYt)
         } catch (e: Exception) {
             val msg = e.message.orEmpty()
             if (msg.contains("zlib", true) || msg.contains("truncated", true) || msg.contains("zip", true)) {
                 File(context.noBackupFilesDir, "youtubedl-android/yt-dlp").deleteRecursively()
                 runCatching { YoutubeDL.getInstance().init(context) }
-                extractWithYtDlp(context, url)
+                extractWithYtDlp(context, url, isYt)
             } else throw e
         }
     }
 
-    private fun extractWithYtDlp(context: Context, url: String): ExtractedMedia {
+    private fun extractWithYtDlp(context: Context, url: String, isYt: Boolean): ExtractedMedia {
         App.repairYtDlpIfCorrupt(context)
+        val cookieFile = File(context.filesDir, "yt_cookies.txt")
+        val hasCookies = cookieFile.exists() && cookieFile.length() > 20L
         val req = YoutubeDLRequest(url).apply {
             addOption("--no-playlist")
             val qjs = File(context.applicationInfo.nativeLibraryDir, "libqjs.so")
             if (qjs.exists()) addOption("--js-runtimes", "quickjs:${qjs.absolutePath}")
-            val cookieFile = File(context.filesDir, "yt_cookies.txt")
-            if (cookieFile.exists() && cookieFile.length() > 20L) {
+            if (hasCookies) {
                 addOption("--cookies", cookieFile.absolutePath)
+            } else if (isYt) {
+                addOption("--extractor-args", "youtube:player_client=android_vr,tv_simply")
             }
         }
 
