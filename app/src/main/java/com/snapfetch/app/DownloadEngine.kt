@@ -265,13 +265,19 @@ object DownloadEngine {
     private fun buildClientMatchedRequest(url: String, existingBytes: Long, mode: Int): okhttp3.Request {
         val builder = okhttp3.Request.Builder().url(url)
         if (mode != 2) {
-            val isWeb = url.contains("c=WEB", true) || url.contains("c=MWEB", true) || url.contains("c=TV", true)
+            val isTv = url.contains("c=TVHTML5", true) || url.contains("c=TV", true)
+            val isWeb = url.contains("c=WEB", true) || url.contains("c=MWEB", true)
             val isVisionOs = url.contains("c=VISIONOS", true) || runCatching { YoutubeParsingHelper.isVisionOsStreamingUrl(url) }.getOrDefault(false)
             val isIos = url.contains("c=IOS", true)
             val isAndroidVr = url.contains("c=ANDROID_VR", true)
             val isAndroid = url.contains("c=ANDROID", true) && !isAndroidVr
 
             when {
+                isTv -> {
+                    builder.header("User-Agent", "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version")
+                    builder.header("Origin", "https://www.youtube.com")
+                    builder.header("Referer", "https://www.youtube.com/")
+                }
                 isVisionOs -> builder.header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15")
                 isIos -> builder.header("User-Agent", "com.google.ios.youtube/21.03.2 (iPhone16,2; U; CPU iOS 18_7_2 like Mac OS X)")
                 isWeb -> {
