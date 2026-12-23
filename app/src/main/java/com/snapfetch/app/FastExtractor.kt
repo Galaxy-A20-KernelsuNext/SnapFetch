@@ -391,10 +391,10 @@ object FastExtractor {
     }
 
     private fun defaultFallbackVideos() = listOf(
-        MediaFormatOption("f_1080", "1080p", "MP4", "H.264", "~", false, 1080),
-        MediaFormatOption("f_720", "720p", "MP4", "H.264", "~", false, 720),
-        MediaFormatOption("f_480", "480p", "MP4", "H.264", "~", false, 480),
-        MediaFormatOption("f_360", "360p", "MP4", "H.264", "~", false, 360)
+        MediaFormatOption("f_1080", "1080p", "MP4", "H.264", "Auto", false, 1080),
+        MediaFormatOption("f_720", "720p", "MP4", "H.264", "Auto", false, 720),
+        MediaFormatOption("f_480", "480p", "MP4", "H.264", "Auto", false, 480),
+        MediaFormatOption("f_360", "360p", "MP4", "H.264", "Auto", false, 360)
     )
 
     private fun simplifyCodec(raw: String?): String = when {
@@ -414,17 +414,17 @@ object FastExtractor {
 
     private fun formatEstOnly(bitrateKbps: Int, durationSec: Long): String {
         val bytes = estimateBytes(bitrateKbps, durationSec)
-        return if (bytes > 0) "~${formatSize(bytes)}" else "~"
+        return if (bytes > 0) formatSize(bytes) else "Auto"
     }
 
     private fun formatSizeWithEst(exactBytes: Long, estBytes: Long): String {
         if (exactBytes > 0) return formatSize(exactBytes)
-        if (estBytes > 0) return "~${formatSize(estBytes)}"
-        return "~"
+        if (estBytes > 0) return formatSize(estBytes)
+        return "Auto"
     }
 
     private fun formatSize(bytes: Long): String {
-        if (bytes <= 0) return "~"
+        if (bytes <= 0) return "Auto"
         val mb = bytes / (1024.0 * 1024.0)
         return if (mb >= 1024) String.format("%.2f GB", mb / 1024.0)
         else String.format("%.1f MB", mb)
