@@ -24,6 +24,10 @@ object SettingsStore {
     private const val KEY_INCOGNITO = "incognito_mode"
     private const val KEY_SPONSORBLOCK = "sponsorblock_skip"
     private const val KEY_SUBTITLES = "embed_subtitles"
+    private const val KEY_AUTO_UPDATE_YTDLP = "auto_update_ytdlp"
+    private const val KEY_LAST_YTDLP_UPDATE = "last_ytdlp_update_ms"
+    private const val KEY_LAST_APP_CHECK = "last_app_check_ms"
+    private const val KEY_PREFER_YTDLP = "prefer_ytdlp_engine"
     private const val KEY_HISTORY = "downloaded_history"
 
     const val DEFAULT_TEMPLATE = "%(uploader).30B - %(title).100B"
@@ -64,6 +68,12 @@ object SettingsStore {
     private val _embedSubtitles = MutableStateFlow(false)
     val embedSubtitles = _embedSubtitles.asStateFlow()
 
+    private val _autoUpdateYtDlp = MutableStateFlow(true)
+    val autoUpdateYtDlp = _autoUpdateYtDlp.asStateFlow()
+
+    private val _preferYtDlpEngine = MutableStateFlow(false)
+    val preferYtDlpEngine = _preferYtDlpEngine.asStateFlow()
+
     private val historyKeys = linkedSetOf<String>()
 
     fun init(context: Context) {
@@ -82,6 +92,8 @@ object SettingsStore {
         _incognitoMode.value = p.getBoolean(KEY_INCOGNITO, false)
         _sponsorBlock.value = p.getBoolean(KEY_SPONSORBLOCK, false)
         _embedSubtitles.value = p.getBoolean(KEY_SUBTITLES, false)
+        _autoUpdateYtDlp.value = p.getBoolean(KEY_AUTO_UPDATE_YTDLP, true)
+        _preferYtDlpEngine.value = p.getBoolean(KEY_PREFER_YTDLP, false)
 
         val savedHistory = p.getStringSet(KEY_HISTORY, emptySet()).orEmpty()
         historyKeys.clear()
@@ -149,6 +161,35 @@ object SettingsStore {
     fun setEmbedSubtitles(context: Context, enabled: Boolean) {
         _embedSubtitles.value = enabled
         edit(context) { putBoolean(KEY_SUBTITLES, enabled) }
+    }
+
+    fun setAutoUpdateYtDlp(context: Context, enabled: Boolean) {
+        _autoUpdateYtDlp.value = enabled
+        edit(context) { putBoolean(KEY_AUTO_UPDATE_YTDLP, enabled) }
+    }
+
+    fun setPreferYtDlpEngine(context: Context, enabled: Boolean) {
+        _preferYtDlpEngine.value = enabled
+        edit(context) { putBoolean(KEY_PREFER_YTDLP, enabled) }
+    }
+
+    fun shouldAutoUpdateYtDlp(context: Context): Boolean {
+        if (!_autoUpdateYtDlp.value) return false
+        val last = context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getLong(KEY_LAST_YTDLP_UPDATE, 0L)
+        return (System.currentTimeMillis() - last) > 3L * 24 * 60 * 60 * 1000
+    }
+
+    fun markYtDlpUpdated(context: Context) {
+        edit(context) { putLong(KEY_LAST_YTDLP_UPDATE, System.currentTimeMillis()) }
+    }
+
+    fun shouldAutoCheckAppUpdate(context: Context): Boolean {
+        val last = context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getLong(KEY_LAST_APP_CHECK, 0L)
+        return (System.currentTimeMillis() - last) > 24L * 60 * 60 * 1000
+    }
+
+    fun markAppUpdateChecked(context: Context) {
+        edit(context) { putLong(KEY_LAST_APP_CHECK, System.currentTimeMillis()) }
     }
 
     fun resetFolderAndFilenamePrefs(context: Context) {
