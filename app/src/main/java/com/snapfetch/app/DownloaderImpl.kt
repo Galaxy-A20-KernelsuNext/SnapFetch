@@ -1,21 +1,51 @@
 package com.snapfetch.app
 
 import android.content.Context
+import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.dnsoverhttps.DnsOverHttps
 import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import java.io.File
+import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 
 class DownloaderImpl private constructor(private val appContext: Context) : Downloader() {
 
-    val sharedClient: OkHttpClient = OkHttpClient.Builder()
-        .readTimeout(30, TimeUnit.SECONDS)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .build()
+    val sharedClient: OkHttpClient = run {
+        val bootstrap = OkHttpClient.Builder()
+            .readTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .build()
+
+        val doh = runCatching {
+            DnsOverHttps.Builder()
+                .client(bootstrap)
+                .url("https://1.1.1.1/dns-query".toHttpUrl())
+                .bootstrapDnsAddresses(
+                    InetAddress.getByName("1.1.1.1"),
+                    InetAddress.getByName("1.0.0.1")
+                )
+                .includeIPv6(false)
+                .build()
+        }.getOrNull()
+
+        val safeDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                return try {
+                    doh?.lookup(hostname) ?: Dns.SYSTEM.lookup(hostname)
+                } catch (_: Exception) {
+                    Dns.SYSTEM.lookup(hostname)
+                }
+            }
+        }
+
+        bootstrap.newBuilder().dns(safeDns).build()
+    }
 
     private fun readYouTubeCookieHeader(): String? {
         val file = File(appContext.filesDir, "yt_cookies.txt")
