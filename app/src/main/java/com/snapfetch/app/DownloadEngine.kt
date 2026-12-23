@@ -528,7 +528,6 @@ object DownloadEngine {
         return null
     }
 
-    /** থাম্বনেইল ডাউনলোড ও স্কয়ার JPEG কনভার্ট (সব মিউজিক প্লেয়ারে ১০০% শো করবে) */
     private fun downloadCoverAsJpeg(client: okhttp3.OkHttpClient, thumbUrl: String, videoUrl: String, destJpg: File): File? {
         val candidates = mutableListOf<String>()
         if (thumbUrl.isNotBlank()) candidates.add(thumbUrl)
@@ -543,7 +542,6 @@ object DownloadEngine {
                     if (!res.isSuccessful) return@use
                     val bytes = res.body?.bytes() ?: return@use
                     val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@use
-                    // স্কয়ার ক্রপ (1:1 Album Art স্ট্যান্ডার্ড)
                     val side = minOf(bmp.width, bmp.height)
                     val x = (bmp.width - side) / 2
                     val y = (bmp.height - side) / 2
@@ -709,7 +707,8 @@ object DownloadEngine {
 
     private fun runLocalFfmpeg(context: Context, args: List<String>): Boolean {
         return try {
-            val ffmpegBin = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+            val nativeDir = context.applicationInfo.nativeLibraryDir
+            val ffmpegBin = File(nativeDir, "libffmpeg.so")
             if (!ffmpegBin.exists()) return false
 
             var libDir = File(context.noBackupFilesDir, "youtubedl-android")
@@ -725,12 +724,15 @@ object DownloadEngine {
                     ?.parentFile
             }
 
+            // nativeDir (যেখানে libc++_shared.so থাকবে) + FFmpeg libDir দুটোই LD_LIBRARY_PATH-এ যোগ করা হয়েছে
+            val paths = listOfNotNull(nativeDir, libDir?.absolutePath, System.getenv("LD_LIBRARY_PATH"))
+                .filter { it.isNotBlank() }
+                .distinct()
+                .joinToString(":")
+
             val pb = ProcessBuilder(listOf(ffmpegBin.absolutePath) + args).apply {
                 redirectErrorStream(true)
-                if (libDir != null) {
-                    val prev = environment()["LD_LIBRARY_PATH"].orEmpty()
-                    environment()["LD_LIBRARY_PATH"] = if (prev.isBlank()) libDir.absolutePath else "${libDir.absolutePath}:$prev"
-                }
+                environment()["LD_LIBRARY_PATH"] = paths
             }
             val proc = pb.start()
             proc.inputStream.bufferedReader().use { r -> while (r.readLine() != null) {} }
@@ -798,6 +800,7 @@ object DownloadEngine {
         task: DownloadTaskItem,
         tempDir: File
     ): File? {
+        App.repairYtDlpIfCorrupt(context)
         val cookieFile = File(context.filesDir, "yt_cookies.txt")
         val hasCookies = cookieFile.exists() && cookieFile.length() > 20L
         val qjs = File(context.applicationInfo.nativeLibraryDir, "libqjs.so")
@@ -936,6 +939,11 @@ object DownloadEngine {
 
                 if (found != null && found.length() > 4096L) return found
             } catch (e: Exception) {
+                val m = e.message.orEmpty()
+                if (m.contains("zlib", true) || m.contains("truncated", true)) {
+                    File(context.noBackupFilesDir, "youtubedl-android/yt-dlp").deleteRecursively()
+                    runCatching { YoutubeDL.getInstance().init(context) }
+                }
                 lastError = e
             }
         }
