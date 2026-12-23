@@ -12,8 +12,8 @@ android {
         applicationId = "com.snapfetch.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "2.0.0"
     }
 
     splits {
@@ -61,9 +61,8 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:4.12.0")
 
-    val ytdlVer = "0.18.1"
-    implementation("io.github.junkfood02.youtubedl-android:library:$ytdlVer")
-    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$ytdlVer")
+    // শুধু FFmpeg (কোনো yt-dlp Python বাইনারি নেই!)
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
 
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
