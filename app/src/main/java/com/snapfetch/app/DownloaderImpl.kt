@@ -1,6 +1,7 @@
 package com.snapfetch.app
 
 import android.content.Context
+import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -18,8 +19,9 @@ class DownloaderImpl private constructor(private val appContext: Context) : Down
 
     val sharedClient: OkHttpClient = run {
         val bootstrap = OkHttpClient.Builder()
-            .readTimeout(30, TimeUnit.SECONDS)
-            .connectTimeout(15, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(6, 3, TimeUnit.MINUTES))
+            .readTimeout(25, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
             .build()
 
         val doh = runCatching {
@@ -34,17 +36,18 @@ class DownloaderImpl private constructor(private val appContext: Context) : Down
                 .build()
         }.getOrNull()
 
-        val safeDns = object : Dns {
+        val hybridDns = object : Dns {
             override fun lookup(hostname: String): List<InetAddress> {
                 return try {
-                    doh?.lookup(hostname) ?: Dns.SYSTEM.lookup(hostname)
+                    Dns.SYSTEM.lookup(hostname).filter { it.address.size == 4 }
+                        .ifEmpty { Dns.SYSTEM.lookup(hostname) }
                 } catch (_: Exception) {
-                    Dns.SYSTEM.lookup(hostname)
+                    doh?.lookup(hostname) ?: throw java.net.UnknownHostException(hostname)
                 }
             }
         }
 
-        bootstrap.newBuilder().dns(safeDns).build()
+        bootstrap.newBuilder().dns(hybridDns).build()
     }
 
     private fun readYouTubeCookieHeader(): String? {
