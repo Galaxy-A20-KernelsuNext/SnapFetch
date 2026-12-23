@@ -13,6 +13,7 @@ import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import java.io.File
 import java.net.InetAddress
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 class DownloaderImpl private constructor(private val appContext: Context) : Downloader() {
@@ -50,21 +51,48 @@ class DownloaderImpl private constructor(private val appContext: Context) : Down
         bootstrap.newBuilder().dns(hybridDns).build()
     }
 
-    private fun readYouTubeCookieHeader(): String? {
+    fun readCookieMap(): Map<String, String> {
         val file = File(appContext.filesDir, "yt_cookies.txt")
-        if (!file.exists() || file.length() < 20L) return null
-        val pairs = mutableListOf<String>()
+        if (!file.exists() || file.length() < 20L) return emptyMap()
+        val map = linkedMapOf<String, String>()
         runCatching {
             file.forEachLine { line ->
                 if (line.isNotBlank() && !line.startsWith("#")) {
                     val cols = line.split("\t")
                     if (cols.size >= 7 && cols[5].isNotBlank()) {
-                        pairs.add("${cols[5]}=${cols[6]}")
+                        map[cols[5]] = cols[6]
                     }
                 }
             }
         }
-        return if (pairs.isNotEmpty()) pairs.joinToString("; ") else null
+        return map
+    }
+
+    fun buildYouTubeAuthHeaders(): Map<String, String> {
+        val cookies = readCookieMap()
+        if (cookies.isEmpty()) return emptyMap()
+        val cookieHeader = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        val origin = "https://www.youtube.com"
+        val ts = System.currentTimeMillis() / 1000L
+        val authParts = mutableListOf<String>()
+
+        fun addScheme(scheme: String, key: String) {
+            val sid = cookies[key] ?: return
+            val hex = MessageDigest.getInstance("SHA-1")
+                .digest("$ts $sid $origin".toByteArray())
+                .joinToString("") { "%02x".format(it) }
+            authParts.add("$scheme ${ts}_$hex")
+        }
+        addScheme("SAPISIDHASH", "SAPISID")
+        addScheme("SAPISID1PHASH", "__Secure-1PAPISID")
+        addScheme("SAPISID3PHASH", "__Secure-3PAPISID")
+
+        val out = linkedMapOf("Cookie" to cookieHeader)
+        if (authParts.isNotEmpty()) {
+            out["Authorization"] = authParts.joinToString(" ")
+            out["X-Origin"] = origin
+        }
+        return out
     }
 
     override fun execute(request: Request): Response {
@@ -73,17 +101,15 @@ class DownloaderImpl private constructor(private val appContext: Context) : Down
             .url(url)
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0")
 
-        if (url.contains("youtube.com", true) || url.contains("googlevideo.com", true)) {
-            readYouTubeCookieHeader()?.let { builder.header("Cookie", it) }
-        }
-
         request.headers().forEach { (key, values) ->
             if (values.isNotEmpty()) {
                 builder.header(key, values.first())
-                for (i in 1 until values.size) {
-                    builder.addHeader(key, values[i])
-                }
+                for (i in 1 until values.size) builder.addHeader(key, values[i])
             }
+        }
+
+        if (url.contains("youtube.com", true) || url.contains("youtubei.googleapis.com", true)) {
+            buildYouTubeAuthHeaders().forEach { (k, v) -> builder.header(k, v) }
         }
 
         val body = request.dataToSend()?.toRequestBody()
@@ -94,23 +120,14 @@ class DownloaderImpl private constructor(private val appContext: Context) : Down
         }
 
         sharedClient.newCall(builder.build()).execute().use { res ->
-            if (res.code == 429) {
-                throw ReCaptchaException("reCaptcha Challenge requested", url)
-            }
+            if (res.code == 429) throw ReCaptchaException("reCaptcha Challenge requested", url)
             val resBody = res.body?.string().orEmpty()
-            return Response(
-                res.code,
-                res.message,
-                res.headers.toMultimap(),
-                resBody,
-                res.request.url.toString()
-            )
+            return Response(res.code, res.message, res.headers.toMultimap(), resBody, res.request.url.toString())
         }
     }
 
     companion object {
-        @Volatile
-        private var instance: DownloaderImpl? = null
+        @Volatile private var instance: DownloaderImpl? = null
 
         fun init(context: Context): DownloaderImpl =
             instance ?: synchronized(this) {
@@ -118,5 +135,6 @@ class DownloaderImpl private constructor(private val appContext: Context) : Down
             }
 
         fun clientOrNull(): OkHttpClient? = instance?.sharedClient
+        fun authHeadersOrEmpty(): Map<String, String> = instance?.buildYouTubeAuthHeaders().orEmpty()
     }
 }
