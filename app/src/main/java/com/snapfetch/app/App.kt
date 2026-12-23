@@ -16,12 +16,14 @@ class App : Application() {
         NewPipe.init(DownloaderImpl.init(this))
 
         CoroutineScope(Dispatchers.IO).launch {
-            try {
-                YoutubeDL.getInstance().init(this@App)
-                FFmpeg.getInstance().init(this@App)
-                YoutubeDL.getInstance().updateYoutubeDL(this@App, YoutubeDL.UpdateChannel.NIGHTLY)
-            } catch (e: Exception) {
-                e.printStackTrace()
+            runCatching { YoutubeDL.getInstance().init(this@App) }
+            runCatching { FFmpeg.getInstance().init(this@App) }
+
+            if (SettingsStore.shouldAutoUpdateYtDlp(this@App)) {
+                runCatching {
+                    YoutubeDL.getInstance().updateYoutubeDL(this@App, YoutubeDL.UpdateChannel.NIGHTLY)
+                    SettingsStore.markYtDlpUpdated(this@App)
+                }
             }
         }
     }
