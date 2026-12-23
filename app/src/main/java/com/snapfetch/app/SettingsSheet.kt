@@ -20,10 +20,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.yausername.youtubedl_android.YoutubeDL
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -41,18 +38,12 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
     val quickMode by SettingsStore.quickDownloadMode.collectAsState()
     val quickHeight by SettingsStore.quickVideoHeight.collectAsState()
     val incognito by SettingsStore.incognitoMode.collectAsState()
-    val sponsorBlock by SettingsStore.sponsorBlock.collectAsState()
-    val embedSubs by SettingsStore.embedSubtitles.collectAsState()
-    val autoUpdateYtDlp by SettingsStore.autoUpdateYtDlp.collectAsState()
-    val preferYtDlp by SettingsStore.preferYtDlpEngine.collectAsState()
 
     var videoTplInput by remember(videoTpl) { mutableStateOf(videoTpl) }
     var audioTplInput by remember(audioTpl) { mutableStateOf(audioTpl) }
     var videoFolder by remember { mutableStateOf(StorageHelper.getFolderDisplayName(context, false)) }
     var audioFolder by remember { mutableStateOf(StorageHelper.getFolderDisplayName(context, true)) }
     var cacheSize by remember { mutableStateOf(StorageHelper.getCacheSizeMb(context)) }
-    var updatingYtDlp by remember { mutableStateOf(false) }
-    var ytDlpVer by remember { mutableStateOf(runCatching { YoutubeDL.getInstance().version(context) }.getOrNull() ?: "Built-in") }
     var checkingAppUpdate by remember { mutableStateOf(false) }
     var pendingAppRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
     var appDownloadPct by remember { mutableIntStateOf(-1) }
@@ -68,7 +59,7 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)) {
         Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 32.dp)) {
             Text("Settings", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-            Text("SnapFetch v${AppUpdater.currentVersion(context)}  •  yt-dlp: $ytDlpVer", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("SnapFetch v${AppUpdater.currentVersion(context)}  •  Pure Native + WebView Sniffer", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(14.dp))
 
             Text("App Theme", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
@@ -134,37 +125,12 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
                 }
             }
             SettingSwitchRow("Incognito Download Mode", incognito) { SettingsStore.setIncognitoMode(context, it) }
-            SettingSwitchRow("SponsorBlock (Skip Sponsors)", sponsorBlock) { SettingsStore.setSponsorBlock(context, it) }
-            SettingSwitchRow("Embed Subtitles (EN / BN)", embedSubs) { SettingsStore.setEmbedSubtitles(context, it) }
 
-            Spacer(Modifier.height(10.dp)); HorizontalDivider(); Spacer(Modifier.height(10.dp))
-
-            Text("Engine & Updates", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            SettingSwitchRow("Auto-update yt-dlp (Every 3 days)", autoUpdateYtDlp) { SettingsStore.setAutoUpdateYtDlp(context, it) }
-            SettingSwitchRow("Always Use yt-dlp Engine (Backup)", preferYtDlp) { SettingsStore.setPreferYtDlpEngine(context, it) }
-
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 FilledTonalButton(
                     onClick = {
-                        if (updatingYtDlp) return@FilledTonalButton
-                        updatingYtDlp = true
-                        scope.launch(Dispatchers.IO) {
-                            val msg = try {
-                                val st = YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.NIGHTLY)
-                                SettingsStore.markYtDlpUpdated(context)
-                                ytDlpVer = runCatching { YoutubeDL.getInstance().version(context) }.getOrNull() ?: ytDlpVer
-                                "yt-dlp: $st ($ytDlpVer)"
-                            } catch (e: Exception) { "Update failed: ${e.message?.take(40)}" }
-                            withContext(Dispatchers.Main) { updatingYtDlp = false; Toast.makeText(context, msg, Toast.LENGTH_LONG).show() }
-                        }
-                    },
-                    modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)
-                ) { Text(if (updatingYtDlp) "Updating..." else "Update yt-dlp") }
-
-                OutlinedButton(
-                    onClick = {
-                        if (checkingAppUpdate) return@OutlinedButton
+                        if (checkingAppUpdate) return@FilledTonalButton
                         checkingAppUpdate = true
                         scope.launch {
                             val release = AppUpdater.checkLatestRelease(context)
@@ -175,10 +141,7 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
                     },
                     modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)
                 ) { Text(if (checkingAppUpdate) "Checking..." else "App Update") }
-            }
 
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(
                     onClick = {
                         StorageHelper.clearUnusedCache(context, DownloadEngine.getActiveTempIds())
@@ -187,16 +150,19 @@ fun SettingsBottomSheet(onDismiss: () -> Unit) {
                     },
                     modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)
                 ) { Text("Clear Temp ($cacheSize)") }
+            }
 
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(
                     onClick = { context.startActivity(Intent(context, YtLoginActivity::class.java)) },
                     modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)
                 ) { Text("YT Login") }
-            }
 
-            Spacer(Modifier.height(8.dp))
-            OutlinedButton(onClick = { showLogsDialog = true }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
-                Text("Inspect Logs (Speed & Error Check)")
+                OutlinedButton(
+                    onClick = { showLogsDialog = true },
+                    modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)
+                ) { Text("Inspect Logs") }
             }
         }
     }
