@@ -53,9 +53,9 @@ object StorageHelper {
         "opus", "ogg" -> "audio/ogg"
         "flac" -> "audio/flac"
         "wav" -> "audio/wav"
-        "webm" -> if (isAudio) "audio/webm" else "video/webm"
+        "webm" -> if (isAudio) "audio/ogg" else "video/webm"
         "mkv" -> "video/x-matroska"
-        else -> if (isAudio) "audio/*" else "video/mp4"
+        else -> if (isAudio) "audio/mp4" else "video/mp4"
     }
 
     fun sanitizeSubdir(raw: String?): String? {
@@ -100,26 +100,41 @@ object StorageHelper {
         val relPath = if (subDirName != null) "$baseDir/SnapFetch/$subDirName" else "$baseDir/SnapFetch"
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
             val collection = if (isAudio) {
                 MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             } else {
                 MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             }
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
-                put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
+
+            fun insertInto(uriCollection: Uri, relative: String, mimeStr: String): Uri? {
+                return try {
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                        put(MediaStore.MediaColumns.MIME_TYPE, mimeStr)
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, relative)
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                    val itemUri = resolver.insert(uriCollection, values) ?: return null
+                    resolver.openOutputStream(itemUri)?.use { out ->
+                        file.inputStream().use { inp -> inp.copyTo(out) }
+                    }
+                    values.clear()
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    resolver.update(itemUri, values, null, null)
+                    itemUri
+                } catch (_: Exception) {
+                    null
+                }
             }
-            val resolver = context.contentResolver
-            val itemUri = resolver.insert(collection, values) ?: return null
-            resolver.openOutputStream(itemUri)?.use { out ->
-                file.inputStream().use { inp -> inp.copyTo(out) }
-            }
-            values.clear()
-            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(itemUri, values, null, null)
-            return itemUri
+
+            return insertInto(collection, relPath, mime)
+                ?: insertInto(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    if (subDirName != null) "${Environment.DIRECTORY_DOWNLOADS}/SnapFetch/$subDirName"
+                    else "${Environment.DIRECTORY_DOWNLOADS}/SnapFetch",
+                    mime
+                )
         } else {
             val dir = Environment.getExternalStoragePublicDirectory(baseDir)
             val targetDir = File(dir, if (subDirName != null) "SnapFetch/$subDirName" else "SnapFetch").apply { mkdirs() }
