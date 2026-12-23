@@ -8,7 +8,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.schabi.newpipe.extractor.NewPipe
-import org.schabi.newpipe.extractor.services.youtube.extractors.YoutubeStreamExtractor
 import java.io.File
 import java.util.zip.ZipFile
 
@@ -18,11 +17,8 @@ class App : Application() {
         SettingsStore.init(this)
         DownloadEngine.loadHistory(this)
         NewPipe.init(DownloaderImpl.init(this))
-        PoTokenProviderImpl.init(this)
-        YoutubeStreamExtractor.setPoTokenProvider(PoTokenProviderImpl)
 
         CoroutineScope(Dispatchers.IO).launch {
-            launch { PoTokenProviderImpl.warmUp() }
             repairYtDlpIfCorrupt(this@App)
             runCatching { YoutubeDL.getInstance().init(this@App) }
             runCatching { FFmpeg.getInstance().init(this@App) }
